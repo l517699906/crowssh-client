@@ -175,6 +175,7 @@ function collectFileMatches(text: string): SemanticMatch[] {
 
 export interface TerminalEnhancements extends IDisposable {
   refresh: () => void;
+  setVisible: (visible: boolean) => void;
 }
 
 function collectMatches(text: string): SemanticMatch[] {
@@ -326,13 +327,31 @@ function getLinks(term: Terminal, lineNumber: number): ILink[] | undefined {
   return links.length > 0 ? links : undefined;
 }
 
+const MAX_VIEWPORT_DECORATIONS = 240;
+const MAX_LINE_MATCH_CACHE = 1500;
+const WRITE_PARSE_DEBOUNCE_MS = 60;
+const TYPING_QUIET_MS = 220;
+
+interface RenderedLineEntry {
+  text: string;
+  isFileListing: boolean;
+  items: ActiveDecoration[];
+}
+
 export function installTerminalEnhancements(
   term: Terminal,
 ): TerminalEnhancements {
-  let decorations: ActiveDecoration[] = [];
+  const renderedLines = new Map<number, RenderedLineEntry>();
+  let totalDecorations = 0;
   let pendingInput = "";
+  let lastInputAt = 0;
   let fileListingRanges: FileListingRange[] = [];
   let activeFileListing: FileListingRange | null = null;
+  const lineMatchCache = new Map<string, SemanticMatch[]>();
+  let visible = true;
+  let disposed = false;
+  let rafId: number | null = null;
+  let writeTimer: ReturnType<typeof setTimeout> | null = null;
 
   const disposeFileListingRange = (range: FileListingRange) => {
     range.start.dispose();
@@ -361,7 +380,42 @@ export function installTerminalEnhancements(
     }
   };
 
+  const getCachedMatches = (text: string): SemanticMatch[] => {
+    const cached = lineMatchCache.get(text);
+    if (cached) return cached;
+    const computed = collectMatches(text);
+    if (lineMatchCache.size >= MAX_LINE_MATCH_CACHE) {
+      const firstKey = lineMatchCache.keys().next().value;
+      if (firstKey !== undefined) lineMatchCache.delete(firstKey);
+    }
+    lineMatchCache.set(text, computed);
+    return computed;
+  };
+
+  const disposeLine = (lineIndex: number) => {
+    const entry = renderedLines.get(lineIndex);
+    if (!entry) return;
+    for (const item of entry.items) {
+      item.decoration.dispose();
+      item.marker.dispose();
+    }
+    totalDecorations = Math.max(0, totalDecorations - entry.items.length);
+    renderedLines.delete(lineIndex);
+  };
+
+  const clearAllRenderedLines = () => {
+    for (const entry of renderedLines.values()) {
+      for (const item of entry.items) {
+        item.decoration.dispose();
+        item.marker.dispose();
+      }
+    }
+    renderedLines.clear();
+    totalDecorations = 0;
+  };
+
   const trackInput = (data: string) => {
+    lastInputAt = performance.now();
     if (data.startsWith("\x1b")) return;
     for (const character of data) {
       if (character === "\r" || character === "\n") {
@@ -387,26 +441,63 @@ export function installTerminalEnhancements(
   };
 
   const render = () => {
-    for (const item of decorations) {
-      item.decoration.dispose();
-      item.marker.dispose();
-    }
-    decorations = [];
+    if (disposed || !visible) return;
 
     const buffer = term.buffer.active;
-    if (buffer.type === "alternate") return;
+    if (buffer.type === "alternate") {
+      clearAllRenderedLines();
+      return;
+    }
     pruneFileListingRanges();
 
     const firstLine = buffer.viewportY;
     const lastLine = Math.min(buffer.length - 1, firstLine + term.rows - 1);
     const cursorLine = buffer.baseY + buffer.cursorY;
+    const typingActive = lastInputAt > 0 && performance.now() - lastInputAt < TYPING_QUIET_MS;
+
+    for (const lineIndex of renderedLines.keys()) {
+      if (lineIndex < firstLine || lineIndex > lastLine) {
+        disposeLine(lineIndex);
+      }
+    }
+
     for (let lineIndex = firstLine; lineIndex <= lastLine; lineIndex += 1) {
       const line = buffer.getLine(lineIndex);
-      if (!line || line.isWrapped) continue;
+      if (!line || line.isWrapped) {
+        disposeLine(lineIndex);
+        continue;
+      }
       const text = line.translateToString(true);
-      if (!text) continue;
+      if (!text) {
+        disposeLine(lineIndex);
+        continue;
+      }
 
-      const matches = collectMatches(text);
+      const isFileListingLine = fileListingRanges.some(
+        (range) =>
+          lineIndex >= range.start.line &&
+          (!range.end || lineIndex < range.end.line),
+      );
+
+      const existing = renderedLines.get(lineIndex);
+      if (
+        existing &&
+        existing.text === text &&
+        existing.isFileListing === isFileListingLine
+      ) {
+        continue;
+      }
+
+      if (typingActive && lineIndex === cursorLine) {
+        disposeLine(lineIndex);
+        continue;
+      }
+
+      disposeLine(lineIndex);
+      if (totalDecorations >= MAX_VIEWPORT_DECORATIONS) continue;
+
+      const baseMatches = getCachedMatches(text);
+      let matches = baseMatches;
       if (
         activeFileListing &&
         lineIndex >= activeFileListing.start.line &&
@@ -414,18 +505,19 @@ export function installTerminalEnhancements(
       ) {
         closeActiveFileListing(lineIndex - cursorLine);
       }
-      const isFileListingLine = fileListingRanges.some(
-        (range) =>
-          lineIndex >= range.start.line &&
-          (!range.end || lineIndex < range.end.line),
-      );
       if (isFileListingLine) {
-        for (const match of collectFileMatches(text)) {
-          if (!matches.some((semantic) => rangesOverlap(match, semantic))) matches.push(match);
+        const fileMatches = collectFileMatches(text);
+        if (fileMatches.length > 0) {
+          matches = [...baseMatches];
+          for (const match of fileMatches) {
+            if (!matches.some((semantic) => rangesOverlap(match, semantic))) matches.push(match);
+          }
         }
       }
 
+      const lineItems: ActiveDecoration[] = [];
       for (const match of matches) {
+        if (totalDecorations + lineItems.length >= MAX_VIEWPORT_DECORATIONS) break;
         const startColumn = stringIndexToColumn(line, match.start);
         const endColumn = stringIndexToColumn(line, match.end);
         if (endColumn <= startColumn) continue;
@@ -439,38 +531,85 @@ export function installTerminalEnhancements(
           foregroundColor: match.color,
           layer: "top",
         });
-        if (decoration) decorations.push({ decoration, marker });
+        if (decoration) lineItems.push({ decoration, marker });
         else marker.dispose();
       }
+      totalDecorations += lineItems.length;
+      renderedLines.set(lineIndex, {
+        text,
+        isFileListing: isFileListingLine,
+        items: lineItems,
+      });
     }
   };
 
+  const scheduleRafRender = () => {
+    if (disposed || !visible || rafId !== null) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      render();
+    });
+  };
+
+  const scheduleWriteRender = () => {
+    if (disposed || !visible) return;
+    const typingActive = lastInputAt > 0 && performance.now() - lastInputAt < TYPING_QUIET_MS;
+    if (writeTimer !== null) {
+      if (!typingActive) return;
+      clearTimeout(writeTimer);
+    }
+    const delay = typingActive ? TYPING_QUIET_MS : WRITE_PARSE_DEBOUNCE_MS;
+    writeTimer = setTimeout(() => {
+      writeTimer = null;
+      scheduleRafRender();
+    }, delay);
+  };
+
   const inputDisposable = term.onData(trackInput);
-  const writeDisposable = term.onWriteParsed(render);
-  const scrollDisposable = term.onScroll(render);
-  const resizeDisposable = term.onResize(render);
-  const bufferDisposable = term.buffer.onBufferChange(render);
+  const writeDisposable = term.onWriteParsed(scheduleWriteRender);
+  const scrollDisposable = term.onScroll(scheduleRafRender);
+  const resizeDisposable = term.onResize(scheduleRafRender);
+  const bufferDisposable = term.buffer.onBufferChange(scheduleRafRender);
   const linkDisposable = term.registerLinkProvider({
     provideLinks: (lineNumber, callback) => callback(getLinks(term, lineNumber)),
   });
 
   return {
-    refresh: render,
+    refresh: () => {
+      lineMatchCache.clear();
+      clearAllRenderedLines();
+      scheduleRafRender();
+    },
+    setVisible: (nextVisible: boolean) => {
+      visible = nextVisible;
+      if (visible) {
+        scheduleRafRender();
+      } else {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        if (writeTimer !== null) {
+          clearTimeout(writeTimer);
+          writeTimer = null;
+        }
+      }
+    },
     dispose: () => {
+      disposed = true;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (writeTimer !== null) clearTimeout(writeTimer);
       inputDisposable.dispose();
       writeDisposable.dispose();
       scrollDisposable.dispose();
       resizeDisposable.dispose();
       bufferDisposable.dispose();
       linkDisposable.dispose();
-      for (const item of decorations) {
-        item.decoration.dispose();
-        item.marker.dispose();
-      }
-      decorations = [];
+      clearAllRenderedLines();
       for (const range of fileListingRanges) disposeFileListingRange(range);
       fileListingRanges = [];
       activeFileListing = null;
+      lineMatchCache.clear();
     },
   };
 }

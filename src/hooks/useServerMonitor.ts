@@ -9,9 +9,12 @@ import {
   type ServerMonitorHistoryPoint,
   type ServerMonitorMetrics,
 } from "../lib/serverMonitorMetrics";
+import { msSinceTerminalInput } from "../lib/terminalActivity";
 
-const EXPANDED_INTERVAL_MS = 2_000;
-const COLLAPSED_INTERVAL_MS = 10_000;
+const EXPANDED_INTERVAL_MS = 4_000;
+const COLLAPSED_INTERVAL_MS = 15_000;
+const TYPING_DEFER_WINDOW_MS = 2_500;
+const TYPING_DEFER_DELAY_MS = 1_500;
 const FAILURE_BACKOFF_MS = [2_000, 4_000, 8_000, 16_000, 30_000];
 const STALE_AFTER_MS = 15_000;
 
@@ -117,9 +120,13 @@ export function useServerMonitor({
       timerRef.current = setTimeout(() => void collect(), delay);
     };
 
-    const collect = async () => {
+    const collect = async (force = false) => {
       timerRef.current = null;
       if (!isCurrent() || document.hidden || inFlight) return;
+      if (!force && msSinceTerminalInput(connectionId) < TYPING_DEFER_WINDOW_MS) {
+        schedule(TYPING_DEFER_DELAY_MS);
+        return;
+      }
 
       inFlight = true;
       const currentRequestId = requestId + 1;
@@ -192,7 +199,7 @@ export function useServerMonitor({
       timerRef.current = null;
       failureCountRef.current = 0;
       cancelInFlight();
-      void collect();
+      void collect(true);
     };
     refreshRef.current = refresh;
     rescheduleRef.current = () => {

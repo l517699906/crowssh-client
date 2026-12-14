@@ -1,24 +1,62 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 
-/** 可拖拽的垂直分隔条：报告水平位移增量 dx 给父组件 */
+/** 可拖拽的垂直分隔条：以 rAF 合批并向父组件报告增量位移 dx */
 export function Splitter({ onResize }: { onResize: (dx: number) => void }) {
-  const startX = useRef(0);
+  const onResizeRef = useRef(onResize);
+  onResizeRef.current = onResize;
+  const cleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    cleanupRef.current?.();
+  }, []);
 
   const handleDown = (e: React.MouseEvent) => {
     e.preventDefault();
-    startX.current = e.clientX;
+    cleanupRef.current?.();
+
+    let lastX = e.clientX;
+    let pendingDx = 0;
+    let rafId: number | null = null;
+
+    const flush = () => {
+      rafId = null;
+      if (pendingDx !== 0) {
+        const dx = pendingDx;
+        pendingDx = 0;
+        onResizeRef.current(dx);
+      }
+    };
 
     const move = (ev: MouseEvent) => {
-      onResize(ev.clientX - startX.current);
+      pendingDx += ev.clientX - lastX;
+      lastX = ev.clientX;
+      if (rafId === null) {
+        rafId = requestAnimationFrame(flush);
+      }
     };
-    const up = () => {
+
+    const cleanup = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (pendingDx !== 0) {
+        const dx = pendingDx;
+        pendingDx = 0;
+        onResizeRef.current(dx);
+      }
       document.removeEventListener("mousemove", move);
-      document.removeEventListener("mouseup", up);
+      document.removeEventListener("mouseup", cleanup);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      if (cleanupRef.current === cleanup) {
+        cleanupRef.current = null;
+      }
     };
+
+    cleanupRef.current = cleanup;
     document.addEventListener("mousemove", move);
-    document.addEventListener("mouseup", up);
+    document.addEventListener("mouseup", cleanup);
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
   };

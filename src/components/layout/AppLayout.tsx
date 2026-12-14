@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { Database, TerminalSquare, ShieldCheck, TriangleAlert, X } from "lucide-react";
 import type { ServerConfig } from "../../types";
 import type { useServers } from "../../hooks/useServers";
@@ -15,7 +16,12 @@ import { ServerFormDialog } from "../servers/ServerFormDialog";
 import { useDbConnections } from "../../hooks/useDbConnections";
 import { useDbSessions } from "../../hooks/useDbSessions";
 import { useWorkbenchStore } from "../../store/workbenchStore";
-import type { DbConnectionConfig } from "../../types/database";
+import { useSqlWorkspaceStore } from "../../store/sqlWorkspaceStore";
+import {
+  hasSessionDirtyChanges,
+  useDbTableWorkspaceStore,
+} from "../../store/dbTableWorkspaceStore";
+import type { DbConnectionConfig, DbSession } from "../../types/database";
 import { DatabaseView } from "../database/DatabaseView";
 import { DbConnectionFormDialog } from "../database/DbConnectionFormDialog";
 import "../database/database.css";
@@ -24,7 +30,11 @@ import "./workbench.css";
 
 type Dialog = { mode: "add" } | { mode: "edit"; server: ServerConfig } | null;
 type HostKeyDialog = { server: ServerConfig; sessionId: string; challenge: SshHostKeyStatusDTO } | null;
-const SqlConsoleView = lazy(() => import("../database/SqlConsoleView").then((module) => ({ default: module.SqlConsoleView })));
+const DatabaseWorkspaceView = lazy(() =>
+  import("../database/DatabaseWorkspaceView").then((module) => ({
+    default: module.DatabaseWorkspaceView,
+  })),
+);
 
 interface Props {
   servers: ReturnType<typeof useServers>;
@@ -32,22 +42,61 @@ interface Props {
 }
 
 export function AppLayout({ servers, terminals }: Props) {
-  const layout = useLayoutStore();
+  const layout = useLayoutStore(
+    useShallow((state) => ({
+      activePane: state.activePane,
+      activeView: state.activeView,
+      leftVisible: state.leftVisible,
+      leftWidth: state.leftWidth,
+      rightVisible: state.rightVisible,
+      rightWidth: state.rightWidth,
+      terminalVisible: state.terminalVisible,
+      showActivity: state.showActivity,
+    })),
+  );
   const dbConnections = useDbConnections();
   const dbSessions = useDbSessions();
-  const workbench = useWorkbenchStore();
+  const workbench = useWorkbenchStore(
+    useShallow((state) => ({
+      tabs: state.tabs,
+      activeId: state.activeId,
+      activate: state.activate,
+    })),
+  );
+  const dbSessionsById = useSqlWorkspaceStore(
+    useShallow((state) => {
+      const map: Record<string, DbSession> = {};
+      for (const id of Object.keys(state.workspaces)) {
+        map[id] = state.workspaces[id].session;
+      }
+      return map;
+    }),
+  );
+  const dbSessionIds = Object.keys(dbSessionsById);
+  const dirtyDbSessionIds = useDbTableWorkspaceStore(
+    useShallow((state) =>
+      Object.keys(state.sessions).filter((id) =>
+        hasSessionDirtyChanges(state.sessions[id]),
+      ),
+    ),
+  );
+  const dirtyDbSessionSet = useMemo(
+    () => new Set(dirtyDbSessionIds),
+    [dirtyDbSessionIds],
+  );
   const [dbDialog, setDbDialog] = useState<{ initial?: DbConnectionConfig } | null>(null);
   const [deleteDb, setDeleteDb] = useState<DbConnectionConfig | null>(null);
   const [closeDb, setCloseDb] = useState<string | null>(null);
   const [dbMutationPending, setDbMutationPending] = useState(false);
-  const activeDb = workbench.activeId ? dbSessions.workspaces[workbench.activeId] : undefined;
+  const activeDbSession = workbench.activeId ? dbSessionsById[workbench.activeId] : undefined;
+  const hasDbSessions = dbSessionIds.length > 0;
   useEffect(() => {
-    if (!Object.keys(dbSessions.workspaces).length) return;
+    if (!hasDbSessions) return;
     const timer = setInterval(() => { void dbSessions.refresh(); }, 15000);
     const refresh = () => { void dbSessions.refresh(); };
     window.addEventListener("focus", refresh);
     return () => { clearInterval(timer); window.removeEventListener("focus", refresh); };
-  }, [Object.keys(dbSessions.workspaces).length, dbSessions.refresh]);
+  }, [hasDbSessions, dbSessions.refresh]);
   const [dialog, setDialog] = useState<Dialog>(null);
   const [hostKeyDialog, setHostKeyDialog] = useState<HostKeyDialog>(null);
   const [trustingHostKey, setTrustingHostKey] = useState(false);
@@ -57,6 +106,28 @@ export function AppLayout({ servers, terminals }: Props) {
   const activeServer = activeTerminal
     ? servers.servers.find((server) => server.id === activeTerminal.serverId)
     : undefined;
+  const activeDbConnection = activeDbSession
+    ? dbConnections.connections.find(
+        (item) => item.connectionId === activeDbSession.connectionId,
+      )
+    : undefined;
+  const rightSidebarTarget = useMemo(
+    () =>
+      activeDbSession
+        ? {
+            kind: "sql" as const,
+            dbSession: activeDbSession,
+            dbConnection: activeDbConnection,
+          }
+        : activeTerminal
+          ? {
+              kind: "terminal" as const,
+              terminal: activeTerminal,
+              server: activeServer,
+            }
+          : undefined,
+    [activeDbSession, activeDbConnection, activeTerminal, activeServer],
+  );
 
   const handleSave = async (cfg: ServerConfig | Omit<ServerConfig, "id">) => {
     return "id" in cfg ? servers.updateServer(cfg) : servers.addServer(cfg);
@@ -113,7 +184,7 @@ export function AppLayout({ servers, terminals }: Props) {
                 activeSessionId={activeTerminal?.id}
               />}
             </div>
-            <Splitter onResize={(dx) => layout.setLeftWidth(layout.leftWidth + dx)} />
+            <Splitter onResize={(dx) => useLayoutStore.getState().nudgeLeftWidth(dx)} />
           </>
         )}
 
@@ -125,42 +196,49 @@ export function AppLayout({ servers, terminals }: Props) {
           {workbench.tabs.length > 0 && <div className="db-workbench-tabs" role="tablist" aria-label="工作台标签">
             {workbench.tabs.map((tab) => {
               const terminal = terminals.sessions.find((item) => item.id === tab.id);
-              const database = dbSessions.workspaces[tab.id];
-              const connection = dbConnections.connections.find((item) => item.connectionId === database?.session.connectionId);
+              const session = dbSessionsById[tab.id];
+              const connection = dbConnections.connections.find((item) => item.connectionId === session?.connectionId);
               const title = tab.kind === "terminal" ? terminal?.title ?? "终端" : connection?.connectionName ?? "SQL 控制台";
+              const isDirtyDb = tab.kind === "sql" && dirtyDbSessionSet.has(tab.id);
               return <div key={tab.id} className={`db-workbench-tab${tab.id === workbench.activeId ? ' active' : ''}`}>
-                <button role="tab" aria-selected={tab.id === workbench.activeId} onClick={() => workbench.activate(tab.id)}>{tab.kind === 'sql' ? <Database size={14} /> : <TerminalSquare size={14} />}{title}</button>
+                <button role="tab" aria-selected={tab.id === workbench.activeId} onClick={() => workbench.activate(tab.id)}>
+                  {tab.kind === 'sql' ? <Database size={14} /> : <TerminalSquare size={14} />}
+                  <span>{title}</span>
+                  {isDirtyDb && <span className="db-dirty-dot" title="存在未保存的表修改" />}
+                </button>
                 <button aria-label={`关闭 ${title}`} onClick={() => {
                   if (tab.kind === 'terminal') terminals.closeSession(tab.id);
-                  else if (database?.session.transactionState !== 'IDLE' || database.session.lifecycleStatus === 'CLOSING') setCloseDb(tab.id);
+                  else if (session?.transactionState !== 'IDLE' || session?.lifecycleStatus === 'CLOSING' || isDirtyDb) setCloseDb(tab.id);
                   else void dbSessions.closeSession(tab.id);
                 }}><X size={13} /></button>
               </div>;
             })}
           </div>}
-          <div className="db-workbench-content" style={{ display: activeDb ? 'none' : 'flex' }}><TerminalPanel
+          <div className="db-workbench-content" style={{ display: activeDbSession ? 'none' : 'flex' }}><TerminalPanel
             terminals={terminals}
             servers={servers.servers}
-            panelVisible={layout.terminalVisible && !activeDb}
+            panelVisible={layout.terminalVisible && !activeDbSession}
             showTabs={false}
             onConnectionReady={() => layout.showActivity("files")}
             onHostKeyChallenge={(server, sessionId, challenge) => setHostKeyDialog({ server, sessionId, challenge })}
           /></div>
-          {Object.keys(dbSessions.workspaces).map((id) => <div key={id} className="db-workbench-content" style={{ display: workbench.activeId === id ? 'flex' : 'none' }}>
-            <Suspense fallback={<p className="db-message">加载 SQL 编辑器…</p>}><SqlConsoleView sessionId={id} refresh={dbSessions.refresh} /></Suspense>
+          {dbSessionIds.map((id) => <div key={id} className="db-workbench-content" style={{ display: workbench.activeId === id ? 'flex' : 'none' }}
+            onPointerDownCapture={() => void dbSessions.reconnectSession(id)}
+            onKeyDownCapture={() => void dbSessions.reconnectSession(id)}>
+            <Suspense fallback={<p className="db-message">加载数据库工作台…</p>}><DatabaseWorkspaceView sessionId={id} refresh={dbSessions.refresh} /></Suspense>
           </div>)}
         </main>
 
         {layout.rightVisible && (
           <>
             <Splitter
-              onResize={(dx) => layout.setRightWidth(layout.rightWidth - dx)}
+              onResize={(dx) => useLayoutStore.getState().nudgeRightWidth(-dx)}
             />
             <div
               className="layout-pane layout-pane-right"
               style={{ width: layout.rightWidth, flexShrink: 0, display: "flex" }}
             >
-              <RightSidebar target={activeDb ? { kind: "sql", dbSession: activeDb.session, dbConnection: dbConnections.connections.find((item) => item.connectionId === activeDb.session.connectionId) } : activeTerminal ? { kind: "terminal", terminal: activeTerminal, server: activeServer } : undefined} />
+              <RightSidebar target={rightSidebarTarget} />
             </div>
           </>
         )}
@@ -181,7 +259,7 @@ export function AppLayout({ servers, terminals }: Props) {
       }} />}
       {(deleteDb || closeDb) && <div className="modal-overlay"><div className="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="db-close-title">
         <div className="modal-header"><strong id="db-close-title">{deleteDb ? `删除连接 ${deleteDb.connectionName}` : '关闭数据库工作台'}</strong></div>
-        <div className="modal-body"><p>{deleteDb ? '删除连接将使相关工作台和审批失效。' : '工作台可能存在未提交事务，关闭时将尝试回滚。连接故障或已隐式提交的修改无法保证回滚。'}</p><p>执行结果未确认时，请先核查数据库实际状态。</p>{dbConnections.error && <p role="alert">{dbConnections.error}</p>}</div>
+        <div className="modal-body"><p>{deleteDb ? '删除连接将使相关工作台和审批失效。' : closeDb && dirtyDbSessionSet.has(closeDb) ? '工作台存在未保存的表数据修改，且可能存在未提交事务；关闭将丢弃未保存修改并尝试回滚事务。' : '工作台可能存在未提交事务，关闭时将尝试回滚。连接故障或已隐式提交的修改无法保证回滚。'}</p><p>执行结果未确认时，请先核查数据库实际状态。</p>{dbConnections.error && <p role="alert">{dbConnections.error}</p>}</div>
         <div className="modal-footer"><button className="btn" disabled={dbMutationPending} onClick={() => { setDeleteDb(null); setCloseDb(null); }}>取消</button><button className="btn btn-primary" disabled={dbMutationPending} onClick={async () => {
           setDbMutationPending(true);
           try {

@@ -19,6 +19,7 @@ import {
   terminalInputFrame,
   terminalResizeFrame,
 } from "../../api/terminalWebSocketProtocol";
+import { clearTerminalInput, markTerminalInput } from "../../lib/terminalActivity";
 import { recordTerminalDiagnostic } from "../../lib/terminalDiagnostics";
 import type { ServerConfig, SessionStatus, TerminalSession } from "../../types";
 import { useThemeStore } from "../../store/themeStore";
@@ -28,14 +29,21 @@ import { installTerminalEnhancements } from "./terminalEnhancements";
 import type { TerminalEnhancements } from "./terminalEnhancements";
 
 const INPUT_FLUSH_DELAY = 10;
-const RESIZE_DELAY = 300;
+const ACK_FLUSH_DELAY = 120;
+const ACK_CHAR_THRESHOLD = 16_384;
+const RESIZE_DELAY = 180;
+const SCROLL_SYNC_DELAY = 300;
 const RECONNECT_BASE_DELAY = 500;
 const RECONNECT_MAX_DELAY = 10_000;
 const HEARTBEAT_INTERVAL = 10_000;
 const HEARTBEAT_TIMEOUT = 30_000;
 const WS_FALLBACK_ATTEMPTS = 3;
 const HTTP_POLL_INTERVAL = 50;
-const DISCONNECT_MARKER = "[连接已断开]";
+
+export interface TerminalTransportInfo {
+  transport: "ws" | "http";
+  rttMs: number | null;
+}
 
 interface Props {
   session: TerminalSession;
@@ -46,6 +54,7 @@ interface Props {
   setBackendSessionId: (id: string, backendSessionId?: string) => void;
   onConnected: () => void;
   onHostKeyChallenge: (challenge: sshApi.SshHostKeyStatusDTO) => void;
+  onTransportChange?: (id: string, info: TerminalTransportInfo) => void;
 }
 
 export interface TerminalViewHandle {
@@ -67,6 +76,7 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
     setBackendSessionId,
     onConnected,
     onHostKeyChallenge,
+    onTransportChange,
   },
   ref,
 ) {
@@ -82,14 +92,21 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
   const inputTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inputBufferRef = useRef<string[]>([]);
   const resizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const ackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingAckSeqRef = useRef<number | null>(null);
+  const unackedCharsRef = useRef(0);
+  const viewportLineRef = useRef(0);
   const lastSizeRef = useRef({ cols: 0, rows: 0 });
   const lifecycleRef = useRef(0);
   const disconnectConnectionOnDisposeRef = useRef(disconnectConnectionOnDispose);
+  const onTransportChangeRef = useRef(onTransportChange);
   const stoppedRef = useRef(false);
   const httpFallbackRef = useRef(false);
   const manuallyDisconnectedRef = useRef(false);
   const termTokens = useThemeStore((state) => state.tokens.terminal);
   disconnectConnectionOnDisposeRef.current = disconnectConnectionOnDispose;
+  onTransportChangeRef.current = onTransportChange;
 
   const stopTimers = () => {
     if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
@@ -97,18 +114,35 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
     if (heartbeatTimerRef.current) clearInterval(heartbeatTimerRef.current);
     if (inputTimerRef.current) clearTimeout(inputTimerRef.current);
     if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
+    if (scrollSyncTimerRef.current) clearTimeout(scrollSyncTimerRef.current);
+    if (ackTimerRef.current) clearTimeout(ackTimerRef.current);
     reconnectTimerRef.current = null;
     pollTimerRef.current = null;
     heartbeatTimerRef.current = null;
     inputTimerRef.current = null;
     resizeTimerRef.current = null;
+    scrollSyncTimerRef.current = null;
+    ackTimerRef.current = null;
+    pendingAckSeqRef.current = null;
+    unackedCharsRef.current = 0;
     inputBufferRef.current = [];
   };
 
   const disconnect = async (disconnectConnection = disconnectConnectionOnDisposeRef.current) => {
+    if (disconnectConnection) {
+      clearTerminalInput(server.id);
+    }
+    const pendingAckSeq = pendingAckSeqRef.current;
+    const webSocket = webSocketRef.current;
+    if (pendingAckSeq !== null && webSocket?.readyState === WebSocket.OPEN) {
+      try {
+        webSocket.send(terminalAckFrame(pendingAckSeq));
+      } catch {
+        // Ignore socket send errors during disconnect.
+      }
+    }
     stoppedRef.current = true;
     stopTimers();
-    const webSocket = webSocketRef.current;
     webSocketRef.current = null;
     if (webSocket && webSocket.readyState < WebSocket.CLOSING) {
       webSocket.close(1000, "manual disconnect");
@@ -229,17 +263,50 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
     httpFallbackRef.current = false;
     let connectSocket: () => Promise<void>;
 
+    const flushAck = () => {
+      if (ackTimerRef.current !== null) {
+        clearTimeout(ackTimerRef.current);
+        ackTimerRef.current = null;
+      }
+      if (!isCurrentLifecycle() || stoppedRef.current) {
+        pendingAckSeqRef.current = null;
+        unackedCharsRef.current = 0;
+        return;
+      }
+      const ackSeq = pendingAckSeqRef.current;
+      pendingAckSeqRef.current = null;
+      unackedCharsRef.current = 0;
+      if (ackSeq !== null && webSocketRef.current?.readyState === WebSocket.OPEN) {
+        webSocketRef.current.send(terminalAckFrame(ackSeq));
+      }
+    };
+
+    const scheduleAck = (serverSeq: number, chunkLength: number) => {
+      pendingAckSeqRef.current = Math.max(pendingAckSeqRef.current ?? 0, serverSeq);
+      unackedCharsRef.current += chunkLength;
+      if (unackedCharsRef.current >= ACK_CHAR_THRESHOLD) {
+        flushAck();
+        return;
+      }
+      if (ackTimerRef.current === null) {
+        ackTimerRef.current = setTimeout(flushAck, ACK_FLUSH_DELAY);
+      }
+    };
+
     const startHttpFallback = () => {
       if (httpFallback || stoppedRef.current) return;
       httpFallback = true;
       httpFallbackRef.current = true;
+      onTransportChangeRef.current?.(session.id, { transport: "http", rttMs: null });
       // HTTP 兼容模式只是传输层降级，必须等首次轮询成功后才能确认服务端仍可用。
       setStatus(session.id, "connecting");
       diagnostic("ws_fallback_http", { attempts: reconnectAttempt });
       const poll = async () => {
-        if (stoppedRef.current || !httpFallback || !backendSessionIdRef.current) return;
+        const backendSessionId = backendSessionIdRef.current;
+        if (!isCurrentLifecycle() || stoppedRef.current || !httpFallback || !backendSessionId) return;
         try {
-          const response = await readOutput(backendSessionIdRef.current);
+          const response = await readOutput(backendSessionId);
+          if (!isCurrentLifecycle() || stoppedRef.current || !httpFallback) return;
           if (response.code !== "0000") {
             markDisconnected(response.info || "服务端连接已断开");
             return;
@@ -251,11 +318,14 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
           }
           if (response.data?.output) term.write(response.data.output);
         } catch (reason) {
+          if (!isCurrentLifecycle() || stoppedRef.current) return;
           diagnostic("http_poll_error", { message: reason instanceof Error ? reason.message : String(reason) });
           markDisconnected("服务端连接已断开，请重新连接");
           return;
         }
-        pollTimerRef.current = setTimeout(() => void poll(), HTTP_POLL_INTERVAL);
+        if (isCurrentLifecycle() && !stoppedRef.current && httpFallback) {
+          pollTimerRef.current = setTimeout(() => void poll(), HTTP_POLL_INTERVAL);
+        }
       };
       void poll();
     };
@@ -308,6 +378,7 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
             case "ready":
               reconnectAttempt = 0;
               setStatus(session.id, "connected");
+              onTransportChangeRef.current?.(session.id, { transport: "ws", rttMs: null });
               diagnostic("ws_ready", {
                 serverSeq: frame.serverSeq,
                 replayTruncated: frame.replayTruncated,
@@ -322,12 +393,13 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
               if (term.cols > 0 && term.rows > 0) {
                 webSocket.send(terminalResizeFrame(term.cols, term.rows));
               }
+              webSocket.send(terminalHeartbeatFrame("ping", Date.now()));
               flushInput();
               term.focus();
               break;
             case "output":
               if (frame.serverSeq <= lastServerSeq) {
-                webSocket.send(terminalAckFrame(lastServerSeq));
+                scheduleAck(lastServerSeq, 0);
                 break;
               }
               if (lastServerSeq > 0 && frame.serverSeq !== lastServerSeq + 1) {
@@ -337,18 +409,19 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
                 });
               }
               lastServerSeq = frame.serverSeq;
-              if (frame.data.includes(DISCONNECT_MARKER)) {
-                terminalPermanentlyClosed = true;
-                markDisconnected("连接已断开");
-                return;
-              }
               term.write(frame.data);
-              webSocket.send(terminalAckFrame(lastServerSeq));
+              scheduleAck(lastServerSeq, frame.data.length);
               break;
             case "ping":
               webSocket.send(terminalHeartbeatFrame("pong", frame.timestamp));
               break;
-            case "pong":
+            case "pong": {
+              const rtt = Math.round(Date.now() - frame.timestamp);
+              if (rtt >= 0 && rtt < 60_000) {
+                onTransportChangeRef.current?.(session.id, { transport: "ws", rttMs: rtt });
+              }
+              break;
+            }
             case "input_ack":
               break;
             case "error":
@@ -356,6 +429,7 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
               term.write(`\r\n\x1b[31m终端通信异常: ${frame.message}\x1b[0m\r\n`);
               break;
             case "terminal_closed":
+              flushAck();
               terminalPermanentlyClosed = true;
               markDisconnected(frame.message || "会话已失效");
               break;
@@ -395,13 +469,19 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
     };
 
     const flushInput = async () => {
-      inputTimerRef.current = null;
+      if (inputTimerRef.current) {
+        clearTimeout(inputTimerRef.current);
+        inputTimerRef.current = null;
+      }
       const input = inputBufferRef.current.join("");
       const webSocket = webSocketRef.current;
-      if (!input || stoppedRef.current) return;
+      if (!input || !isCurrentLifecycle() || stoppedRef.current) return;
       if (httpFallback) {
+        const backendSessionId = backendSessionIdRef.current;
+        if (!backendSessionId) return;
         inputBufferRef.current = [];
-        const response = await writeInput({ sessionId: backendSessionIdRef.current!, input });
+        const response = await writeInput({ sessionId: backendSessionId, input });
+        if (!isCurrentLifecycle() || stoppedRef.current) return;
         if (response.code !== "0000") {
           inputBufferRef.current.unshift(input);
           markDisconnected(response.info || "服务端连接已断开，请重新连接");
@@ -422,19 +502,30 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
 
     const dataDisposable = term.onData((data) => {
       if (stoppedRef.current || !backendSessionIdRef.current) return;
+      markTerminalInput(server.id);
       inputBufferRef.current.push(data);
+      if (!httpFallback && webSocketRef.current?.readyState === WebSocket.OPEN) {
+        void flushInput();
+        return;
+      }
       if (!inputTimerRef.current) {
         inputTimerRef.current = setTimeout(() => void flushInput(), INPUT_FLUSH_DELAY);
       }
     });
     const scrollDisposable = term.onScroll((line) => {
-      useWorkspaceStore.getState().setTerminalViewportLine(session.id, line);
+      viewportLineRef.current = line;
+      if (scrollSyncTimerRef.current !== null) return;
+      scrollSyncTimerRef.current = setTimeout(() => {
+        scrollSyncTimerRef.current = null;
+        useWorkspaceStore.getState().setTerminalViewportLine(session.id, viewportLineRef.current);
+      }, SCROLL_SYNC_DELAY);
     });
 
     const sendResize = () => {
       resizeTimerRef.current = null;
       const webSocket = webSocketRef.current;
-      if (stoppedRef.current) return;
+      const backendSessionId = backendSessionIdRef.current;
+      if (stoppedRef.current || !backendSessionId) return;
       try {
         fit.fit();
         const nextSize = { cols: term.cols, rows: term.rows };
@@ -448,7 +539,7 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
         }
         lastSizeRef.current = nextSize;
         if (httpFallback) {
-          void resizeTerminal({ sessionId: backendSessionIdRef.current!, ...nextSize });
+          void resizeTerminal({ sessionId: backendSessionId, ...nextSize });
         } else if (webSocket?.readyState === WebSocket.OPEN) {
           webSocket.send(terminalResizeFrame(nextSize.cols, nextSize.rows));
         }
@@ -570,17 +661,21 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
   }, []);
 
   useEffect(() => {
+    enhancementsRef.current?.setVisible(visible);
     if (!visible || !fitRef.current || !termRef.current) return;
     const term = termRef.current;
-    requestAnimationFrame(() => {
+    const frameId = requestAnimationFrame(() => {
       try {
         fitRef.current?.fit();
         const viewportLine =
-          useWorkspaceStore.getState().workspaces[session.id]?.terminalViewportLine ?? 0;
+          viewportLineRef.current ||
+          (useWorkspaceStore.getState().workspaces[session.id]?.terminalViewportLine ?? 0);
         term.scrollToLine(viewportLine);
         const webSocket = webSocketRef.current;
+        const backendSessionId = backendSessionIdRef.current;
         const nextSize = { cols: term.cols, rows: term.rows };
         if (
+          backendSessionId &&
           (webSocket?.readyState === WebSocket.OPEN || httpFallbackRef.current) &&
           nextSize.cols > 0 &&
           nextSize.rows > 0 &&
@@ -589,7 +684,7 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
         ) {
           lastSizeRef.current = nextSize;
           if (httpFallbackRef.current) {
-            void resizeTerminal({ sessionId: backendSessionIdRef.current!, ...nextSize });
+            void resizeTerminal({ sessionId: backendSessionId, ...nextSize });
           } else {
             webSocket?.send(terminalResizeFrame(nextSize.cols, nextSize.rows));
           }
@@ -599,7 +694,8 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
         // 容器恢复可见后的首帧可能尚未完成布局。
       }
     });
-  }, [visible]);
+    return () => cancelAnimationFrame(frameId);
+  }, [session.id, visible]);
 
   useEffect(() => {
     if (termRef.current) {

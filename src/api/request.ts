@@ -93,9 +93,14 @@ export function post<T>(path: string, body?: unknown, params?: Record<string, st
     return request<T>('POST', path, body, params)
 }
 
-/** POST 请求，允许调用方为长耗时操作指定独立超时。 */
-export function postWithTimeout<T>(path: string, body: unknown, timeoutMs: number) {
-    return request<T>('POST', path, body, undefined, timeoutMs)
+/** POST 请求，允许调用方为长耗时操作指定独立超时与取消信号。 */
+export function postWithTimeout<T>(
+    path: string,
+    body: unknown,
+    timeoutMs: number,
+    signal?: AbortSignal,
+) {
+    return request<T>('POST', path, body, undefined, timeoutMs, signal)
 }
 
 /** 发起不设短超时的流式 POST 请求，由调用方负责读取响应体和取消请求。 */

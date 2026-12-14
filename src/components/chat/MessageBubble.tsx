@@ -1,4 +1,5 @@
 import { isValidElement, memo, useEffect, useState, type ReactNode } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Check,
   ChevronDown,
@@ -70,15 +71,46 @@ function nodeText(node: ReactNode): string {
   return "";
 }
 
-// 围栏代码块交给 CodeBlock 渲染（高亮 + 复制），行内 code 保持默认
-const markdownComponents: Components = {
-  pre({ children }) {
-    const child = Array.isArray(children) ? children[0] : children;
-    const className = isValidElement<{ className?: string }>(child) ? child.props.className ?? "" : "";
-    const language = /language-([\w+#.-]+)/.exec(className)?.[1];
-    return <CodeBlock code={nodeText(child).replace(/\n$/, "")} language={language} />;
-  },
-};
+const REMARK_PLUGINS = [remarkGfm];
+
+function buildMarkdownComponents(streaming: boolean): Components {
+  return {
+    a({ href, children }) {
+      return (
+        <a
+          href={href}
+          rel="noopener noreferrer"
+          onClick={(event) => {
+            event.preventDefault();
+            if (!href) return;
+            try {
+              const parsed = new URL(href);
+              if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+                void openUrl(parsed.toString()).catch(() => {
+                  window.open(parsed.toString(), "_blank", "noopener,noreferrer");
+                });
+              }
+            } catch {
+              // ignore non-URL links
+            }
+          }}
+        >
+          {children}
+        </a>
+      );
+    },
+    pre({ children }) {
+      const child = Array.isArray(children) ? children[0] : children;
+      const className = isValidElement<{ className?: string }>(child) ? child.props.className ?? "" : "";
+      const language = /language-([\w+#.-]+)/.exec(className)?.[1];
+      return <CodeBlock code={nodeText(child).replace(/\n$/, "")} language={language} streaming={streaming} />;
+    },
+  };
+}
+
+// 围栏代码块交给 CodeBlock 渲染（高亮 + 复制），外链在系统浏览器打开
+const settledMarkdownComponents = buildMarkdownComponents(false);
+const streamingMarkdownComponents = buildMarkdownComponents(true);
 
 const MarkdownContent = memo(function MarkdownContent({
   content,
@@ -89,7 +121,11 @@ const MarkdownContent = memo(function MarkdownContent({
 }) {
   return (
     <div className="transcript-markdown">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents} skipHtml>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        components={streaming ? streamingMarkdownComponents : settledMarkdownComponents}
+        skipHtml
+      >
         {content}
       </ReactMarkdown>
       {streaming && <span className="typing-caret" aria-hidden="true" />}

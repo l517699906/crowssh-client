@@ -1,6 +1,7 @@
-use crate::device_identity;
+use crate::device_identity::{self, require_main_window};
 use keyring::{Entry, Error};
 use serde::{Deserialize, Serialize};
+use tauri::WebviewWindow;
 
 const SERVICE: &str = "com.crowssh.ssh.v2";
 
@@ -43,34 +44,52 @@ fn validate_credentials(credentials: &SshCredentials) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn ssh_credentials_save(
+pub async fn ssh_credentials_save(
+    window: WebviewWindow,
     connection_id: String,
     credentials: SshCredentials,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     validate_credentials(&credentials)?;
     let serialized = serde_json::to_string(&credentials).map_err(|error| error.to_string())?;
-    entry(&connection_id)?
-        .set_password(&serialized)
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        entry(&connection_id)?
+            .set_password(&serialized)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("保存服务器凭据任务失败: {error}"))?
 }
 
 #[tauri::command]
-pub fn ssh_credentials_read(connection_id: String) -> Result<Option<SshCredentials>, String> {
-    match entry(&connection_id)?.get_password() {
+pub async fn ssh_credentials_read(
+    window: WebviewWindow,
+    connection_id: String,
+) -> Result<Option<SshCredentials>, String> {
+    require_main_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || match entry(&connection_id)?.get_password() {
         Ok(serialized) => serde_json::from_str(&serialized)
             .map(Some)
             .map_err(|error| error.to_string()),
         Err(Error::NoEntry) => Ok(None),
         Err(error) => Err(error.to_string()),
-    }
+    })
+    .await
+    .map_err(|error| format!("读取服务器凭据任务失败: {error}"))?
 }
 
 #[tauri::command]
-pub fn ssh_credentials_delete(connection_id: String) -> Result<(), String> {
-    match entry(&connection_id)?.delete_credential() {
+pub async fn ssh_credentials_delete(
+    window: WebviewWindow,
+    connection_id: String,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || match entry(&connection_id)?.delete_credential() {
         Ok(()) | Err(Error::NoEntry) => Ok(()),
         Err(error) => Err(error.to_string()),
-    }
+    })
+    .await
+    .map_err(|error| format!("删除服务器凭据任务失败: {error}"))?
 }
 
 #[cfg(test)]

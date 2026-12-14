@@ -23,19 +23,23 @@ function groupFor(timestamp: number): HistoryGroup {
   return "更早";
 }
 
+const TIME_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
+const DATE_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit",
+  day: "2-digit",
+});
+
 function formatTime(timestamp: number): string {
   const date = new Date(timestamp);
   if (groupFor(timestamp) === "今天") {
-    return new Intl.DateTimeFormat("zh-CN", {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(date);
+    return TIME_FORMATTER.format(date);
   }
-  return new Intl.DateTimeFormat("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-  }).format(date);
+  return DATE_FORMATTER.format(date);
 }
 
 function conversationStatus(conversation: Conversation): "idle" | "running" | "success" | "error" {

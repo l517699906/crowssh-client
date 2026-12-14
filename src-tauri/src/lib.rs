@@ -1,10 +1,10 @@
 mod ai_secrets;
 mod device_identity;
-mod ssh;
 mod ssh_secrets;
 
 #[tauri::command]
-fn restart_app(app: tauri::AppHandle) {
+fn restart_app(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
+    device_identity::require_main_window(&window)?;
     app.restart();
 }
 
@@ -18,7 +18,6 @@ pub fn run() {
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
             Ok(())
         })
-        .manage(ssh::AppState::default())
         .invoke_handler(tauri::generate_handler![
             ai_secrets::ai_secret_save,
             ai_secrets::ai_secret_status,
@@ -30,11 +29,6 @@ pub fn run() {
             ssh_secrets::ssh_credentials_save,
             ssh_secrets::ssh_credentials_read,
             ssh_secrets::ssh_credentials_delete,
-            ssh::ssh_connect,
-            ssh::ssh_test_connection,
-            ssh::ssh_send_input,
-            ssh::ssh_resize,
-            ssh::ssh_disconnect,
             restart_app
         ])
         .run(tauri::generate_context!())

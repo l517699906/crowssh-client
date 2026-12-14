@@ -83,6 +83,13 @@ export function ChatPanel({ target }: Props) {
   const title = view === "history" ? "历史记录" : view === "preview" ? "只读预览" : "AI 助手";
   const TitleIcon = view === "history" ? History : view === "preview" ? Eye : Sparkles;
   const canSend = Boolean(resource?.ready && active && conversationMatchesTarget(active, target));
+  const resourceKind = resource?.resourceKind;
+  const resourceLabel = resource?.label;
+  const messageContext = useMemo(
+    () => (view === "chat" && resourceKind && resourceLabel ? { kind: resourceKind, label: resourceLabel } : undefined),
+    [resourceKind, resourceLabel, view],
+  );
+  const handleSuggestion = view === "chat" && canSend ? setDraft : undefined;
 
   return (
     <div className="chat-panel">
@@ -152,8 +159,8 @@ export function ChatPanel({ target }: Props) {
             key={displayedConversation?.id ?? `${view}:empty`}
             turns={displayedConversation?.turns ?? []}
             onApprovalDecision={view === "chat" ? decideCommandApproval : undefined}
-            context={view === "chat" && resource ? { kind: resource.resourceKind, label: resource.label } : undefined}
-            onSuggestion={view === "chat" && canSend ? setDraft : undefined}
+            context={messageContext}
+            onSuggestion={handleSuggestion}
           />
           {view === "chat" && error && (
             <div className="chat-status" role="alert">{error}</div>

@@ -18,11 +18,11 @@ function loadLanguage(name: string) {
   return pending;
 }
 
-function useLanguageSupport(language?: string) {
+function useLanguageSupport(language?: string, deferred?: boolean) {
   const [support, setSupport] = useState<LanguageSupport | null>(null);
   useEffect(() => {
     setSupport(null);
-    if (!language) return;
+    if (!language || deferred) return;
     let cancelled = false;
     void loadLanguage(language).then((loaded) => {
       if (!cancelled) setSupport(loaded);
@@ -30,7 +30,7 @@ function useLanguageSupport(language?: string) {
     return () => {
       cancelled = true;
     };
-  }, [language]);
+  }, [deferred, language]);
   return support;
 }
 
@@ -56,11 +56,15 @@ interface Props {
   /** 头部左侧显示的标签，默认使用语言名 */
   label?: string;
   className?: string;
+  streaming?: boolean;
 }
 
-export const CodeBlock = memo(function CodeBlock({ code, language, label, className }: Props) {
-  const support = useLanguageSupport(language);
-  const highlighted = useMemo(() => renderHighlighted(code, support), [code, support]);
+export const CodeBlock = memo(function CodeBlock({ code, language, label, className, streaming }: Props) {
+  const support = useLanguageSupport(language, streaming);
+  const highlighted = useMemo(
+    () => (streaming ? code : renderHighlighted(code, support)),
+    [code, streaming, support],
+  );
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const resetTimer = useRef<number | undefined>(undefined);
 

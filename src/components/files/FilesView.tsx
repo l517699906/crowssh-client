@@ -83,6 +83,14 @@ function formatModifiedTime(modifiedAt: number) {
 export function FilesView({ server, activeSessionId }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const fileListRef = useRef<HTMLDivElement>(null);
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestScrollTopRef = useRef(0);
+  useEffect(() => () => {
+    if (scrollTimerRef.current !== null) {
+      clearTimeout(scrollTimerRef.current);
+      scrollTimerRef.current = null;
+    }
+  }, [activeSessionId]);
   const [contextMenu, setContextMenu] = useState<{
     file: RemoteFile;
     target: "entry" | "directory";
@@ -434,9 +442,15 @@ export function FilesView({ server, activeSessionId }: Props) {
               onContextMenu={handleDirectoryContextMenu}
               onScroll={(event) => {
                 if (!activeSessionId) return;
-                useWorkspaceStore
-                  .getState()
-                  .setFileScrollTop(activeSessionId, event.currentTarget.scrollTop);
+                latestScrollTopRef.current = event.currentTarget.scrollTop;
+                if (scrollTimerRef.current !== null) return;
+                const sessionIdForScroll = activeSessionId;
+                scrollTimerRef.current = setTimeout(() => {
+                  scrollTimerRef.current = null;
+                  useWorkspaceStore
+                    .getState()
+                    .setFileScrollTop(sessionIdForScroll, latestScrollTopRef.current);
+                }, 250);
               }}
             >
               {files.map((file) => {

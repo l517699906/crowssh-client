@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   Agent,
   AssistantTextItem,
@@ -73,7 +73,11 @@ function resolveConversationModel(
 }
 
 export function useChat(target?: ChatTarget) {
+  const targetRef = useRef(target);
+  targetRef.current = target;
   const resource = describeChatTarget(target);
+  const resourceRef = useRef(resource);
+  resourceRef.current = resource;
   const resourceKind = resource?.resourceKind ?? "SSH";
   const activeProfile = useAiConfigStore((state) =>
     state.profiles.find((profile) => profile.id === state.activeProfileId),
@@ -176,15 +180,17 @@ export function useChat(target?: ChatTarget) {
   }, [agents, resource?.id, resource?.connectionId, resource?.label, resourceKind]);
 
   const setActiveConversation = useCallback((conversationId: string) => {
-    if (!resource) return false;
+    const currentResource = resourceRef.current;
+    const currentTarget = targetRef.current;
+    if (!currentResource) return false;
     const conversation = useChatStore.getState().conversations.find(
       (item) => item.id === conversationId,
     );
-    if (!conversation || !conversationMatchesTarget(conversation, target)
+    if (!conversation || !conversationMatchesTarget(conversation, currentTarget)
       || useChatStore.getState().runningByConversation[conversationId]) return false;
-    useChatStore.getState().bindConversation(resource.id, conversationId);
+    useChatStore.getState().bindConversation(currentResource.id, conversationId);
     return true;
-  }, [target]);
+  }, []);
 
   const setModel = useCallback((model: string) => {
     if (!activeId || !activeProfile || !availableModels.includes(model)) return;
@@ -219,12 +225,13 @@ export function useChat(target?: ChatTarget) {
     }
 
     if (item.resourceKind?.startsWith('DB')) {
-      const live = target?.kind === 'sql' ? useSqlWorkspaceStore.getState().workspaces[target.dbSession.dbSessionId] : undefined;
+      const currentTarget = targetRef.current;
+      const live = currentTarget?.kind === 'sql' ? useSqlWorkspaceStore.getState().workspaces[currentTarget.dbSession.dbSessionId] : undefined;
       const binding = streamBindings.get(conversation.id);
-      if (!live || target?.kind !== 'sql' || !item.databaseApproval || !item.resourceSnapshot
+      if (!live || currentTarget?.kind !== 'sql' || !item.databaseApproval || !item.resourceSnapshot
         || !item.serverTurnId || binding?.turnId !== item.serverTurnId || binding.stopRequested
         || !state.runningByConversation[conversation.id] || live.session.lifecycleStatus !== 'READY'
-        || !snapshotMatchesDatabaseTarget(item.resourceSnapshot, { ...target, dbSession: live.session })
+        || !snapshotMatchesDatabaseTarget(item.resourceSnapshot, { ...currentTarget, dbSession: live.session })
         || !Number.isFinite(Date.parse(item.databaseApproval.expiresAt))
         || Date.parse(item.databaseApproval.expiresAt) <= Date.now()) throw new Error('数据库审批已失效，请在当前目标重新发起请求');
       const response = await agentApi.decideDatabaseApproval(item.approvalId, conversation.serverSessionId, item.serverTurnId, decision);
@@ -264,17 +271,20 @@ export function useChat(target?: ChatTarget) {
         errorMessage: decision === "deny" ? "用户已拒绝执行该命令。" : undefined,
       },
     });
-  }, [activeId, target]);
+  }, [activeId]);
 
   const sendMessage = useCallback(async (text: string) => {
+    const currentResource = resourceRef.current;
+    const currentTarget = targetRef.current;
+    const currentKind = currentResource?.resourceKind ?? "SSH";
     const content = text.trim();
-    if (!content || !resource?.backendSessionId || !resource.ready) return;
+    if (!content || !currentResource?.backendSessionId || !currentResource.ready) return;
 
     const state = useChatStore.getState();
-    const conversationId = state.activeByTerminal[resource.id];
+    const conversationId = state.activeByTerminal[currentResource.id];
     const conversation = state.conversations.find((item) => item.id === conversationId);
-    if (!conversation || !conversationMatchesTarget(conversation, target)) return;
-    if (state.runningByConversation[conversation.id] || state.runningByTerminal[resource.id]) return;
+    if (!conversation || !conversationMatchesTarget(conversation, currentTarget)) return;
+    if (state.runningByConversation[conversation.id] || state.runningByTerminal[currentResource.id]) return;
 
     const turnId = uid();
     const statusItemId = `${turnId}:status`;
@@ -295,20 +305,21 @@ export function useChat(target?: ChatTarget) {
     };
 
     state.dispatch({ type: "start_turn", conversationId: conversation.id, turn });
-    state.setRunning(conversation.id, resource.id, true);
+    state.setRunning(conversation.id, currentResource.id, true);
     state.setError(conversation.id, null);
-    const streamBinding = { resourceKind, backendSessionId: resource.backendSessionId, stopRequested: false } as {
+    const streamBinding = { resourceKind: currentKind, backendSessionId: currentResource.backendSessionId, stopRequested: false } as {
       sessionId?: string; resourceKind: 'SSH' | 'DB'; backendSessionId: string; turnId?: string; stopRequested: boolean;
     };
     streamBindings.set(conversation.id, streamBinding);
 
-    let animationFrameId: number | null = null;
+    let textFlushTimer: ReturnType<typeof setTimeout> | null = null;
     const pendingText = new Map<string, AssistantTextItem>();
     const flushPendingText = () => {
-      if (animationFrameId !== null) {
-        cancelAnimationFrame(animationFrameId);
-        animationFrameId = null;
+      if (textFlushTimer !== null) {
+        clearTimeout(textFlushTimer);
+        textFlushTimer = null;
       }
+      if (pendingText.size === 0) return;
       const pendingItems = [...pendingText.values()];
       pendingText.clear();
       pendingItems.forEach((item) => {
@@ -329,11 +340,8 @@ export function useChat(target?: ChatTarget) {
         content: `${queued?.content ?? ""}${chunk}`,
         createdAt: queued?.createdAt ?? Date.now(),
       });
-      if (animationFrameId === null) {
-        animationFrameId = requestAnimationFrame(() => {
-          animationFrameId = null;
-          flushPendingText();
-        });
+      if (textFlushTimer === null) {
+        textFlushTimer = setTimeout(flushPendingText, 64);
       }
     };
 
@@ -345,7 +353,7 @@ export function useChat(target?: ChatTarget) {
       const model = resolveConversationModel(activeProfile, conversation.modelSelection);
 
       let sessionId = conversation.serverSessionId;
-      if (sessionId && (resourceKind === "DB" ? conversation.dbSessionId : conversation.terminalSessionId) !== resource.backendSessionId) {
+      if (sessionId && (currentKind === "DB" ? conversation.dbSessionId : conversation.terminalSessionId) !== currentResource.backendSessionId) {
         // 工作台重新打开会产生新会话，旧聊天绑定不能继承新资源执行权。
         sessionId = undefined;
         useChatStore.getState().dispatch({
@@ -354,9 +362,9 @@ export function useChat(target?: ChatTarget) {
         });
       }
       if (!sessionId) {
-        const sessionResponse = await (resourceKind === "DB"
-          ? agentApi.createDatabaseSession(conversation.agentId, resource.connectionId, resource.backendSessionId)
-          : agentApi.createSession(conversation.agentId, resource.connectionId, resource.backendSessionId));
+        const sessionResponse = await (currentKind === "DB"
+          ? agentApi.createDatabaseSession(conversation.agentId, currentResource.connectionId, currentResource.backendSessionId)
+          : agentApi.createSession(conversation.agentId, currentResource.connectionId, currentResource.backendSessionId));
         if (sessionResponse.code !== "0000" || !sessionResponse.data?.sessionId) {
           throw new Error(sessionResponse.info || "创建会话失败");
         }
@@ -365,7 +373,7 @@ export function useChat(target?: ChatTarget) {
           type: "set_session",
           conversationId: conversation.id,
           sessionId,
-          ...(resourceKind === "DB" ? { dbSessionId: resource.backendSessionId } : { terminalSessionId: resource.backendSessionId }),
+          ...(currentKind === "DB" ? { dbSessionId: currentResource.backendSessionId } : { terminalSessionId: currentResource.backendSessionId }),
         });
       }
 
@@ -385,15 +393,15 @@ export function useChat(target?: ChatTarget) {
           agentId: conversation.agentId,
           sessionId,
           message: content,
-          ...(resourceKind === "DB" ? { dbConnectionId: resource.connectionId, dbSessionId: resource.backendSessionId, supportsDbApproval: true as const }
-            : { connectionId: resource.connectionId, terminalSessionId: resource.backendSessionId }),
+          ...(currentKind === "DB" ? { dbConnectionId: currentResource.connectionId, dbSessionId: currentResource.backendSessionId, supportsDbApproval: true as const }
+            : { connectionId: currentResource.connectionId, terminalSessionId: currentResource.backendSessionId }),
           runtimeModel: runtimeModelConfigFromProfile(activeProfile, apiKey, model),
         },
         abortController.signal,
       )) {
-        if (resourceKind === 'DB') {
+        if (currentKind === 'DB') {
           if (!event.turnId || !event.resourceSnapshot || event.sessionId !== sessionId
-            || target?.kind !== 'sql' || !snapshotMatchesDatabaseTarget(event.resourceSnapshot, target)
+            || currentTarget?.kind !== 'sql' || !snapshotMatchesDatabaseTarget(event.resourceSnapshot, currentTarget)
             || (streamBinding.turnId && streamBinding.turnId !== event.turnId)) throw new Error('数据库事件目标或轮次不匹配，已停止接收');
           streamBinding.turnId = event.turnId;
           if (streamBinding.stopRequested) { stopConversationStream(conversation.id); throw new DOMException('Stopped', 'AbortError'); }
@@ -404,7 +412,7 @@ export function useChat(target?: ChatTarget) {
             type: "set_session",
             conversationId: conversation.id,
             sessionId,
-            ...(resourceKind === "DB" ? { dbSessionId: resource.backendSessionId } : { terminalSessionId: resource.backendSessionId }),
+            ...(currentKind === "DB" ? { dbSessionId: currentResource.backendSessionId } : { terminalSessionId: currentResource.backendSessionId }),
           });
         }
         const eventTime = event.timestamp ?? Date.now();
@@ -594,9 +602,10 @@ export function useChat(target?: ChatTarget) {
         completedAt: Date.now(),
       });
     } catch (reason) {
-      if (resourceKind === 'DB' && streamBinding.turnId && streamBinding.sessionId) {
+      if (currentKind === 'DB' && streamBinding.turnId && streamBinding.sessionId) {
         void cancelAndObserveDatabaseTurn(conversation.id, streamBinding.sessionId, streamBinding.backendSessionId, streamBinding.turnId);
       }
+      abortController?.abort();
       flushPendingText();
       const stopped = reason instanceof DOMException && reason.name === "AbortError";
       const message = stopped
@@ -625,14 +634,14 @@ export function useChat(target?: ChatTarget) {
       });
       useChatStore.getState().setError(conversation.id, stopped ? null : message);
     } finally {
-      if (animationFrameId !== null || pendingText.size > 0) flushPendingText();
+      if (textFlushTimer !== null || pendingText.size > 0) flushPendingText();
       if (abortController && streamControllers.get(conversation.id) === abortController) {
         streamControllers.delete(conversation.id);
       }
       if (streamBindings.get(conversation.id) === streamBinding) streamBindings.delete(conversation.id);
-      useChatStore.getState().setRunning(conversation.id, resource.id, false);
+      useChatStore.getState().setRunning(conversation.id, currentResource.id, false);
     }
-  }, [activeProfile, target]);
+  }, [activeProfile]);
 
   return {
     agents,

@@ -103,6 +103,7 @@ export async function* streamChatMessage(
       if (done) break;
     }
   } finally {
+    await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }

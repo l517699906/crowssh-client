@@ -4,8 +4,9 @@ import CodeMirror from '@uiw/react-codemirror'
 import { sql, MySQL } from '@codemirror/lang-sql'
 import { EditorView } from '@codemirror/view'
 import * as api from '../../api/dbSession'
-import { listDatabases } from '../../api/dbMetadata'
+import { ensureSessionDatabases } from '../../lib/dbMetadataLoader'
 import { useSqlWorkspaceStore } from '../../store/sqlWorkspaceStore'
+import { useDbTableWorkspaceStore } from '../../store/dbTableWorkspaceStore'
 import { selectSqlStatement } from '../../lib/sqlStatementSplit'
 import { ResultGrid } from './ResultGrid'
 import { recordSqlHistory } from '../../lib/sqlHistory'
@@ -21,6 +22,9 @@ const extensions = [sql({ dialect: MySQL }), EditorView.theme({
 
 export function SqlConsoleView({ sessionId, refresh }: { sessionId: string; refresh: () => Promise<void> }) {
     const workspace = useSqlWorkspaceStore((state) => state.workspaces[sessionId])
+    const sharedDatabases = useDbTableWorkspaceStore((state) => state.sessions[sessionId]?.databases ?? null)
+    const includeSystem = useDbTableWorkspaceStore((state) => state.sessions[sessionId]?.includeSystem ?? false)
+    const databases = sharedDatabases ?? []
     const editor = useRef<EditorView | null>(null)
     const drag = useRef<{ y: number; height: number } | null>(null)
     const submitting = useRef(false)
@@ -29,7 +33,7 @@ export function SqlConsoleView({ sessionId, refresh }: { sessionId: string; refr
     const unresolvedId = workspace?.unresolvedExecutionId ?? null
     const setUnresolvedId = (id: string | null) => useSqlWorkspaceStore.getState().update(sessionId, { unresolvedExecutionId: id })
     const [cancelNotice, setCancelNotice] = useState('')
-    const [databases, setDatabases] = useState<string[]>([])
+    const [databasesLoading, setDatabasesLoading] = useState(false)
     const [historyOpen, setHistoryOpen] = useState(false)
     const [historyError, setHistoryError] = useState('')
     const store = useSqlWorkspaceStore.getState
@@ -40,6 +44,21 @@ export function SqlConsoleView({ sessionId, refresh }: { sessionId: string; refr
                 : workspace.session.tlsIdentityVerified === false ? 'TLS 已加密，服务器身份未验证'
                     : 'TLS 已加密，身份验证状态未提供'
     const busy = pending || unresolvedId !== null || pollId !== null || workspace?.execution?.state === 'RUNNING'
+
+    useEffect(() => {
+        if (!ready || sharedDatabases !== null) {
+            setDatabasesLoading(false)
+            return
+        }
+        let cancelled = false
+        setDatabasesLoading(true)
+        void ensureSessionDatabases(sessionId, includeSystem).finally(() => {
+            if (!cancelled) setDatabasesLoading(false)
+        })
+        return () => {
+            cancelled = true
+        }
+    }, [sessionId, ready, includeSystem, sharedDatabases])
 
     useEffect(() => {
         const execution = workspace?.execution
@@ -140,18 +159,12 @@ export function SqlConsoleView({ sessionId, refresh }: { sessionId: string; refr
         <div className="db-console-context">
             <label htmlFor={`db-select-${sessionId}`}>当前数据库</label>
             <select id={`db-select-${sessionId}`} aria-label="当前数据库" disabled={!ready || busy} value={workspace.session.currentDatabase ?? ''} onChange={(event) => void changeDatabase(event.target.value)}>
-                <option value="">选择数据库</option>
+                <option value="">{databasesLoading ? '加载数据库中…' : '选择数据库'}</option>
                 {[...new Set([workspace.session.currentDatabase, ...databases])].filter((name): name is string => Boolean(name)).map((name) => <option key={name} value={name}>{name}</option>)}
             </select>
-            <button className="icon-btn" title="刷新可选数据库" aria-label="加载库列表" disabled={!ready || busy} onClick={async () => {
-                if (submitting.current) return
-                submitting.current = true; setPending(true)
-                try {
-                    const response = await listDatabases(sessionId)
-                    if (response.code === '0000' && response.data) setDatabases(response.data)
-                    else store().update(sessionId, { error: response.info })
-                } finally { submitting.current = false; setPending(false) }
-            }}><RefreshCw size={14} /></button>
+            <button className="icon-btn" title="刷新可选数据库" aria-label="加载库列表" disabled={!ready || busy} onClick={() => {
+                if (!submitting.current) useDbTableWorkspaceStore.getState().invalidateSessionMetadata(sessionId)
+            }}><RefreshCw size={14} className={databasesLoading ? 'spin' : undefined} /></button>
             <button className="btn db-context-refresh" disabled={pending} onClick={() => void refresh()}><RefreshCw size={13} />刷新会话状态</button>
         </div>
         <div className="db-console-toolbar">
@@ -195,7 +208,9 @@ export function SqlConsoleView({ sessionId, refresh }: { sessionId: string; refr
         <p>MySQL {workspace.session.serverVersion ?? '版本未提供'} · {tlsStatus} · 会话时区：{workspace.session.sessionTimeZone}</p></div>
         {!ready && <p className="db-message" role="status">{workspace.session.lifecycleStatus === 'CLOSING' ? '会话正在清理，请刷新状态确认是否已关闭。'
             : workspace.session.lifecycleStatus === 'OPENING' ? '会话正在连接。'
-                : '会话已不可执行，编辑器草稿仍保留；请重新打开数据库工作台。'}</p>}
+                : workspace.session.lifecycleStatus === 'CLOSED' || workspace.session.lifecycleStatus === 'BROKEN'
+                    ? '连接已断开，草稿已保留；点击工作台或继续输入将自动重新连接。'
+                    : '会话已不可执行，编辑器草稿仍保留；请重新打开数据库工作台。'}</p>}
         {workspace.error && <p className="db-message" role="alert">{workspace.error}</p>}
         {historyError && <p className="db-message" role="status">{historyError}</p>}
         {historyOpen && <SqlHistoryPanel connectionId={workspace.session.connectionId} onClose={() => setHistoryOpen(false)} onInsert={(text) => store().edit(sessionId, text)} />}

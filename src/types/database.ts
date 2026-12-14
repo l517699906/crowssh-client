@@ -158,3 +158,175 @@ export interface DbToolResult {
     reason?: string
     result?: (Omit<DbQueryResult, 'affectedRows'> & { affectedRows: number | string | null; previewTruncated?: boolean }) | null
 }
+
+export interface DbTableColumnDetail {
+    ordinal: number
+    name: string
+    dataType: string
+    columnType: string
+    nullable: boolean
+    defaultValue: string | null
+    keyType: string | null
+    extra: string | null
+    comment: string | null
+    characterMaximumLength: number | null
+    numericPrecision: number | null
+    numericScale: number | null
+    charset: string | null
+    collation: string | null
+    autoIncrement: boolean
+    generated: boolean
+}
+
+export interface DbTableIndexDetail {
+    name: string
+    unique: boolean
+    indexType: string | null
+    columns: string[]
+}
+
+export interface DbTableForeignKey {
+    constraintName: string
+    columnName: string
+    referencedDatabase: string
+    referencedTable: string
+    referencedColumn: string
+    updateRule: string | null
+    deleteRule: string | null
+}
+
+export interface DbTableStructure {
+    database: string
+    table: string
+    tableType: string
+    engine: string | null
+    tableCollation: string | null
+    tableComment: string | null
+    estimatedRows: number | null
+    sizeBytes: number | null
+    primaryKeyColumns: string[]
+    editable: boolean
+    readOnlyReason: string | null
+    columns: DbTableColumnDetail[]
+    indexes: DbTableIndexDetail[]
+    foreignKeys: DbTableForeignKey[]
+}
+
+export interface DbTableDdl {
+    database: string
+    table: string
+    objectType: string
+    ddl: string
+}
+
+export type DbTableSortDirection = 'ASC' | 'DESC'
+export type DbTableFilterOperator =
+    | 'EQ'
+    | 'NEQ'
+    | 'GT'
+    | 'GTE'
+    | 'LT'
+    | 'LTE'
+    | 'LIKE'
+    | 'NOT_LIKE'
+    | 'IN'
+    | 'IS_NULL'
+    | 'IS_NOT_NULL'
+export type DbTableCountMode = 'ESTIMATED' | 'EXACT' | 'NONE'
+
+export interface DbTableSortItem {
+    column: string
+    direction: DbTableSortDirection
+}
+
+export interface DbTableFilterItem {
+    column: string
+    operator: DbTableFilterOperator
+    value?: unknown
+    values?: unknown[]
+}
+
+export interface DbTableRowsRequest {
+    dbSessionId: string
+    database: string
+    table: string
+    page?: number
+    pageSize?: number
+    columns?: string[]
+    sorts?: DbTableSortItem[]
+    filters?: DbTableFilterItem[]
+    quickSearch?: string
+    countMode?: DbTableCountMode
+}
+
+export interface DbTableRowsPage {
+    database: string
+    table: string
+    page: number
+    pageSize: number
+    hasMore: boolean
+    totalRows: number | null
+    totalRowsExact: boolean
+    primaryKeyColumns: string[]
+    editable: boolean
+    readOnlyReason: string | null
+    columns: DbResultColumn[]
+    rows: (string | null)[][]
+    truncated: boolean
+    truncationReasons: string[]
+    executionMillis: number
+    previewSql: string
+}
+
+export interface DbTableRowUpdate {
+    primaryKey: Record<string, unknown>
+    changes: Record<string, unknown>
+}
+
+export interface DbTableInsertRequest {
+    dbSessionId: string
+    database: string
+    table: string
+    rows: Record<string, unknown>[]
+    dryRun?: boolean
+}
+
+export interface DbTableUpdateRequest {
+    dbSessionId: string
+    database: string
+    table: string
+    primaryKey: Record<string, unknown>
+    changes: Record<string, unknown>
+    dryRun?: boolean
+}
+
+export interface DbTableDeleteRequest {
+    dbSessionId: string
+    database: string
+    table: string
+    primaryKeys: Record<string, unknown>[]
+    dryRun?: boolean
+}
+
+export interface DbTableApplyRequest {
+    dbSessionId: string
+    database: string
+    table: string
+    inserts?: Record<string, unknown>[]
+    updates?: DbTableRowUpdate[]
+    deletes?: Record<string, unknown>[]
+    dryRun?: boolean
+}
+
+export interface DbTableMutationResponse {
+    database: string
+    table: string
+    dryRun: boolean
+    insertedRows: number
+    updatedRows: number
+    deletedRows: number
+    affectedRows: number
+    executionMillis: number
+    previewSqls: string[]
+    generatedKeys: string[]
+}

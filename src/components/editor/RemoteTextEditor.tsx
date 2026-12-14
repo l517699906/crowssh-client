@@ -69,6 +69,7 @@ export function RemoteTextEditor({ target }: Props) {
   const dirtyRef = useRef(false);
   const savingRef = useRef(false);
   const closingRef = useRef(false);
+  const loadRequestIdRef = useRef(0);
   const saveRef = useRef<() => Promise<void>>(async () => undefined);
 
   const setDirtyState = useCallback((nextDirty: boolean) => {
@@ -85,10 +86,13 @@ export function RemoteTextEditor({ target }: Props) {
       return;
     }
 
+    const requestId = loadRequestIdRef.current + 1;
+    loadRequestIdRef.current = requestId;
     setRequestState("loading");
     setErrorMessage(null);
     try {
       const loaded = await readRemoteText(target.connectionId, target.path);
+      if (loadRequestIdRef.current !== requestId) return;
       documentRef.current = loaded;
       contentRef.current = loaded.content;
       setDocumentInfo(loaded);
@@ -96,6 +100,7 @@ export function RemoteTextEditor({ target }: Props) {
       setDirtyState(false);
       setRequestState("ready");
     } catch (reason) {
+      if (loadRequestIdRef.current !== requestId) return;
       setRequestState("error");
       setErrorMessage(messageOf(reason));
     }

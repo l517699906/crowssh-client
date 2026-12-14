@@ -37,8 +37,27 @@ export const useSqlWorkspaceStore = create<SqlWorkspaceState>((set) => ({
     refreshSession: (session) => set((state) => {
         const current = state.workspaces[session.dbSessionId]
         if (!current || current.session.sessionGeneration !== session.sessionGeneration) return state
-        const changed = current.session.targetContextVersion !== session.targetContextVersion
-            || current.session.configVersion !== session.configVersion || session.lifecycleStatus !== 'READY'
+        const prev = current.session
+        const sameCapabilities = prev.capabilityStates === session.capabilityStates
+            || (prev.capabilityStates != null && session.capabilityStates != null
+                && Object.keys(prev.capabilityStates).length === Object.keys(session.capabilityStates).length
+                && Object.entries(prev.capabilityStates).every(([k, v]) => session.capabilityStates?.[k] === v))
+        const unchanged = prev.configVersion === session.configVersion
+            && prev.currentDatabase === session.currentDatabase
+            && prev.targetContextVersion === session.targetContextVersion
+            && prev.lifecycleStatus === session.lifecycleStatus
+            && prev.consoleLaneStatus === session.consoleLaneStatus
+            && prev.aiLaneStatus === session.aiLaneStatus
+            && prev.autoCommit === session.autoCommit
+            && prev.transactionState === session.transactionState
+            && prev.sessionTimeZone === session.sessionTimeZone
+            && prev.serverVersion === session.serverVersion
+            && prev.tlsEncrypted === session.tlsEncrypted
+            && prev.tlsIdentityVerified === session.tlsIdentityVerified
+            && sameCapabilities
+        if (unchanged) return state
+        const changed = prev.targetContextVersion !== session.targetContextVersion
+            || prev.configVersion !== session.configVersion || session.lifecycleStatus !== 'READY'
         return { workspaces: { ...state.workspaces, [session.dbSessionId]: {
             ...current, session, prepared: changed ? null : current.prepared,
         } } }

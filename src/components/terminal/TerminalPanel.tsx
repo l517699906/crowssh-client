@@ -1,11 +1,10 @@
-import { useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Eraser, PlugZap, RefreshCw, TerminalSquare } from "lucide-react";
 import type { ServerConfig, TerminalSession } from "../../types";
 import type { useTerminals } from "../../hooks/useTerminals";
 import { ErrorBoundary } from "../common/ErrorBoundary";
 import { TerminalTabs } from "./TerminalTabs";
-import { TerminalView } from "./TerminalView";
-import type { TerminalViewHandle } from "./TerminalView";
+import { TerminalView, type TerminalTransportInfo, type TerminalViewHandle } from "./TerminalView";
 import "./terminal.css";
 
 interface Props {
@@ -33,6 +32,40 @@ export function TerminalPanel({ terminals, servers, panelVisible, showTabs = tru
   const snapRef = useRef<Record<string, ServerConfig>>({});
   const viewRefs = useRef(new Map<string, TerminalViewHandle>());
   const reconnectingRef = useRef(new Set<string>());
+  const manuallyDisconnectedRef = useRef(new Set<string>());
+  const [transportBySession, setTransportBySession] = useState<
+    Record<string, TerminalTransportInfo>
+  >({});
+  const handleTransportChange = useCallback(
+    (sessionId: string, info: TerminalTransportInfo) => {
+      setTransportBySession((prev) => {
+        const cur = prev[sessionId];
+        if (cur && cur.transport === info.transport && cur.rttMs === info.rttMs) {
+          return prev;
+        }
+        return { ...prev, [sessionId]: info };
+      });
+    },
+    [],
+  );
+  useEffect(() => {
+    const liveIds = new Set(sessions.map((session) => session.id));
+    Object.keys(snapRef.current).forEach((id) => {
+      if (!liveIds.has(id)) delete snapRef.current[id];
+    });
+    manuallyDisconnectedRef.current.forEach((id) => {
+      if (!liveIds.has(id)) manuallyDisconnectedRef.current.delete(id);
+    });
+    setTransportBySession((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((id) => liveIds.has(id))) return prev;
+      const next: Record<string, TerminalTransportInfo> = {};
+      for (const id of keys) {
+        if (liveIds.has(id)) next[id] = prev[id];
+      }
+      return next;
+    });
+  }, [sessions]);
   const resolve = (s: TerminalSession): ServerConfig | undefined => {
     const found = servers.find((sv) => sv.id === s.serverId);
     if (found) snapRef.current[s.id] = found;
@@ -41,6 +74,7 @@ export function TerminalPanel({ terminals, servers, panelVisible, showTabs = tru
 
   const activeSession = sessions.find((session) => session.id === activeId);
   const activeServer = activeSession ? resolve(activeSession) : undefined;
+  const activeTransport = activeSession ? transportBySession[activeSession.id] : undefined;
   const canReconnect =
     activeSession?.status === "disconnected" || activeSession?.status === "error";
   const sessionCountByServer = new Map<string, number>();
@@ -54,6 +88,7 @@ export function TerminalPanel({ terminals, servers, panelVisible, showTabs = tru
     sessionCountByServer.get(session.serverId) === 1;
 
   const handleReconnect = async (sessionId: string) => {
+    manuallyDisconnectedRef.current.delete(sessionId);
     const reconnectingSession = sessions.find((session) => session.id === sessionId);
     if (!reconnectingSession) return;
     if (reconnectingRef.current.has(sessionId)) return;
@@ -71,6 +106,7 @@ export function TerminalPanel({ terminals, servers, panelVisible, showTabs = tru
   };
 
   const handleDisconnect = async (session: TerminalSession) => {
+    manuallyDisconnectedRef.current.add(session.id);
     interruptSessionChat(session.id);
     await viewRefs.current
       .get(session.id)
@@ -102,6 +138,29 @@ export function TerminalPanel({ terminals, servers, panelVisible, showTabs = tru
                     ? "连接失败"
                     : "已断开"}
             </span>
+            {activeSession.status === "connected" && activeTransport && (
+              <span
+                className={`terminal-transport-pill${
+                  activeTransport.transport === "http" ||
+                  (activeTransport.rttMs !== null && activeTransport.rttMs >= 150)
+                    ? " warn"
+                    : ""
+                }`}
+                title={
+                  activeTransport.transport === "http"
+                    ? "WebSocket 连接失败，已降级为 HTTP 轮询"
+                    : activeTransport.rttMs !== null
+                      ? `WebSocket 往返延迟 ${activeTransport.rttMs} ms`
+                      : "WebSocket 通道已建立"
+                }
+              >
+                {activeTransport.transport === "http"
+                  ? "HTTP 轮询（高延迟）"
+                  : activeTransport.rttMs !== null
+                    ? `WS · ${activeTransport.rttMs}ms`
+                    : "WS"}
+              </span>
+            )}
           </div>
           <div className="terminal-toolbar-actions">
             {canReconnect && (
@@ -135,7 +194,13 @@ export function TerminalPanel({ terminals, servers, panelVisible, showTabs = tru
         </div>
       )}
 
-      <div className="terminal-body">
+      <div className="terminal-body" onPointerDownCapture={() => {
+        if (activeSession?.status === 'disconnected' && !manuallyDisconnectedRef.current.has(activeSession.id)) void handleReconnect(activeSession.id);
+      }} onKeyDownCapture={(event) => {
+        if (activeSession?.status === 'disconnected' && !manuallyDisconnectedRef.current.has(activeSession.id)) {
+          event.preventDefault(); event.stopPropagation(); void handleReconnect(activeSession.id);
+        }
+      }}>
         {sessions.length === 0 ? (
           <div className="empty-state">
             <TerminalSquare size={30} strokeWidth={1.5} />
@@ -178,6 +243,7 @@ export function TerminalPanel({ terminals, servers, panelVisible, showTabs = tru
                   setStatus={setStatus}
                   onConnected={onConnectionReady}
                   onHostKeyChallenge={(challenge) => onHostKeyChallenge(server, s.id, challenge)}
+                  onTransportChange={handleTransportChange}
                 />
               </ErrorBoundary>
             ) : null;

@@ -13,12 +13,15 @@ interface StoredConversation extends Conversation {
 }
 
 let initializePromise: Promise<void> | null = null;
+let databasePromise: Promise<IDBDatabase | null> | null = null;
 let persistenceStarted = false;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
+const dirtyConversationIds = new Set<string>();
 
 function openDatabase(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
-  return new Promise((resolve, reject) => {
+  if (databasePromise) return databasePromise;
+  databasePromise = new Promise((resolve, reject) => {
     const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
     request.onupgradeneeded = () => {
       const database = request.result;
@@ -28,9 +31,23 @@ function openDatabase(): Promise<IDBDatabase | null> {
         store.createIndex("updatedAt", "updatedAt", { unique: false });
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("无法打开聊天历史数据库"));
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => {
+        db.close();
+        databasePromise = null;
+      };
+      db.onclose = () => {
+        databasePromise = null;
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      databasePromise = null;
+      reject(request.error ?? new Error("无法打开聊天历史数据库"));
+    };
   });
+  return databasePromise;
 }
 
 function isTranscriptItem(value: unknown): value is TranscriptItem {
@@ -134,31 +151,31 @@ async function loadConversations(): Promise<Conversation[]> {
       resolve(conversations);
     };
     request.onerror = () => reject(request.error ?? new Error("无法读取聊天历史"));
-    transaction.oncomplete = () => database.close();
+    transaction.onerror = () => reject(transaction.error ?? new Error("无法读取聊天历史"));
+    transaction.onabort = () => reject(transaction.error ?? new Error("读取聊天历史已中止"));
   });
 }
 
-async function saveConversations(conversations: Conversation[]): Promise<void> {
+async function saveConversations(conversations: Conversation[], onlyIds?: Set<string>): Promise<void> {
+  const targets = onlyIds && onlyIds.size > 0
+    ? conversations.filter((conversation) => onlyIds.has(conversation.id))
+    : conversations;
+  if (targets.length === 0) return;
   const database = await openDatabase();
   if (!database) return;
   await new Promise<void>((resolve, reject) => {
     const transaction = database.transaction(CONVERSATION_STORE, "readwrite");
     const store = transaction.objectStore(CONVERSATION_STORE);
-    conversations.forEach((conversation) => {
+    targets.forEach((conversation) => {
       const record: StoredConversation = {
         ...conversationForHistory(conversation),
         schemaVersion: SCHEMA_VERSION,
       };
       store.put(record);
     });
-    transaction.oncomplete = () => {
-      database.close();
-      resolve();
-    };
-    transaction.onerror = () => {
-      database.close();
-      reject(transaction.error ?? new Error("无法保存聊天历史"));
-    };
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error ?? new Error("无法保存聊天历史"));
+    transaction.onabort = () => reject(transaction.error ?? new Error("保存聊天历史已中止"));
   });
 }
 
@@ -167,10 +184,21 @@ function startPersistence(): void {
   persistenceStarted = true;
   useChatStore.subscribe((state, previous) => {
     if (!state.hydrated || state.conversations === previous.conversations) return;
+    const prevById = new Map(previous.conversations.map((item) => [item.id, item]));
+    for (const conv of state.conversations) {
+      if (prevById.get(conv.id) !== conv) {
+        dirtyConversationIds.add(conv.id);
+      }
+    }
+    if (dirtyConversationIds.size === 0) return;
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       saveTimer = null;
-      void saveConversations(useChatStore.getState().conversations).catch(() => undefined);
+      const idsToSave = new Set(dirtyConversationIds);
+      dirtyConversationIds.clear();
+      void saveConversations(useChatStore.getState().conversations, idsToSave).catch(() => {
+        idsToSave.forEach((id) => dirtyConversationIds.add(id));
+      });
     }, SAVE_DELAY_MS);
   });
 }

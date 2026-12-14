@@ -4,7 +4,6 @@ import * as sshApi from "../api/sshConnection";
 import type { SshConnectionDTO, SshConnectionPayload } from "../api/sshConnection";
 import {
   deleteSshCredentials,
-  readSshCredentials,
   saveSshCredentials,
   type SshCredentials,
 } from "../api/sshSecrets";
@@ -18,16 +17,13 @@ interface SessionCredentials {
   passphrase?: string;
 }
 
-type CredentialMap = Record<string, SessionCredentials>;
 type ConnectionOptionsMap = Record<string, ConnectionOptions>;
 const OPTIONS_KEY = "server.connection-options.v1";
 
 function toServerConfig(
   dto: SshConnectionDTO,
-  credentials: CredentialMap,
   options: ConnectionOptionsMap,
 ): ServerConfig {
-  const local = credentials[dto.connectionId];
   const legacyOptions = options[dto.connectionId];
   return {
     id: dto.connectionId,
@@ -36,10 +32,7 @@ function toServerConfig(
     port: dto.port,
     username: dto.username,
     authType: dto.authType === 2 ? "key" : "password",
-    password: local?.password,
-    privateKey: local?.privateKey,
-    passphrase: local?.passphrase,
-    savePassword: Boolean(local),
+    savePassword: true,
     connectionTimeout:
       dto.connectTimeout ?? legacyOptions?.connectionTimeout ?? DEFAULT_CONNECTION_OPTIONS.connectionTimeout,
     keepAliveInterval:
@@ -80,13 +73,6 @@ function toSessionCredentials(config: ServerConfig | Omit<ServerConfig, "id">): 
     : null;
 }
 
-function fromStoredCredentials(credentials: SshCredentials | null): SessionCredentials | null {
-  if (!credentials) return null;
-  return credentials.type === "password"
-    ? { password: credentials.password }
-    : { privateKey: credentials.privateKey, passphrase: credentials.passphrase };
-}
-
 function toStoredCredentials(
   config: ServerConfig | Omit<ServerConfig, "id">,
 ): SshCredentials | null {
@@ -102,30 +88,27 @@ function toStoredCredentials(
 }
 
 export function useServers() {
-  const credentialsRef = useRef<CredentialMap>({});
   const optionsRef = useRef<ConnectionOptionsMap>(load<ConnectionOptionsMap>(OPTIONS_KEY, {}));
+  const revisionRef = useRef(0);
   const [servers, setServers] = useState<ServerConfig[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const rememberCredentials = useCallback(
     async (connectionId: string, config: ServerConfig | Omit<ServerConfig, "id">) => {
-      const credentials = toSessionCredentials(config);
-      if (credentials) {
-        credentialsRef.current = { ...credentialsRef.current, [connectionId]: credentials };
-        await saveSshCredentials(connectionId, toStoredCredentials(config)!);
+      if (!config.savePassword) {
+        await deleteSshCredentials(connectionId);
         return;
       }
-      const { [connectionId]: _, ...next } = credentialsRef.current;
-      credentialsRef.current = next;
-      await deleteSshCredentials(connectionId);
+      const stored = toStoredCredentials(config);
+      if (stored) {
+        await saveSshCredentials(connectionId, stored);
+      }
     },
     [],
   );
 
   const forgetCredentials = useCallback(async (connectionId: string) => {
-    const { [connectionId]: _, ...next } = credentialsRef.current;
-    credentialsRef.current = next;
     await deleteSshCredentials(connectionId);
   }, []);
 
@@ -136,32 +119,14 @@ export function useServers() {
   }, []);
 
   const refresh = useCallback(async () => {
+    const revision = ++revisionRef.current;
     setLoading(true);
     setError(null);
     const response = await sshApi.getConnectionList();
+    if (revisionRef.current !== revision) return;
     if (response.code === "0000") {
-      let credentialReadFailed = false;
       const items = response.data ?? [];
-      const loadedCredentials = await Promise.all(
-        items.map(async (item) => {
-          const cached = credentialsRef.current[item.connectionId];
-          if (cached) return [item.connectionId, cached] as const;
-          try {
-            const stored = await readSshCredentials(item.connectionId);
-            return [item.connectionId, fromStoredCredentials(stored)] as const;
-          } catch {
-            credentialReadFailed = true;
-            return [item.connectionId, null] as const;
-          }
-        }),
-      );
-      const nextCredentials = { ...credentialsRef.current };
-      for (const [connectionId, credentials] of loadedCredentials) {
-        if (credentials) nextCredentials[connectionId] = credentials;
-      }
-      credentialsRef.current = nextCredentials;
-      setServers(items.map((item) => toServerConfig(item, nextCredentials, optionsRef.current)));
-      if (credentialReadFailed) setError("部分服务器凭据无法从系统钥匙串读取");
+      setServers(items.map((item) => toServerConfig(item, optionsRef.current)));
     } else {
       setError(response.info || "无法读取服务端连接列表");
     }
@@ -186,7 +151,8 @@ export function useServers() {
       } catch {
         setError("服务器已创建，但凭据无法保存到系统钥匙串");
       }
-      const server = toServerConfig(response.data, credentialsRef.current, optionsRef.current);
+      revisionRef.current += 1;
+      const server = toServerConfig(response.data, optionsRef.current);
       setServers((current) => [server, ...current]);
       return true;
     },
@@ -207,7 +173,8 @@ export function useServers() {
       } catch {
         setError("服务器已更新，但凭据无法保存到系统钥匙串");
       }
-      const server = toServerConfig(response.data, credentialsRef.current, optionsRef.current);
+      revisionRef.current += 1;
+      const server = toServerConfig(response.data, optionsRef.current);
       setServers((current) => current.map((item) => (item.id === config.id ? server : item)));
       return true;
     },

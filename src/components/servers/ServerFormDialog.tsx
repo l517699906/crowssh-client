@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Eye,
   EyeOff,
@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import * as sshApi from "../../api/sshConnection";
+import { readSshCredentials } from "../../api/sshSecrets";
 import type { AuthType, ServerConfig } from "../../types";
 
 interface Props {
@@ -40,6 +41,24 @@ export function ServerFormDialog({ initial, onSave, onClose }: Props) {
   const [pendingHostKey, setPendingHostKey] = useState<sshApi.SshHostKeyStatusDTO | null>(null);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const credentialEditedRef = useRef(false);
+
+  useEffect(() => {
+    if (!initial?.id) return;
+    let cancelled = false;
+    void readSshCredentials(initial.id).then((stored) => {
+      if (cancelled || !stored) return;
+      setSavePassword(true);
+      if (credentialEditedRef.current) return;
+      if (stored.type === "password") {
+        setPassword(stored.password);
+      } else {
+        setPrivateKey(stored.privateKey);
+        setPassphrase(stored.passphrase ?? "");
+      }
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [initial?.id]);
   const [passwordVisible, setPasswordVisible] = useState(false);
   const [privateKeyVisible, setPrivateKeyVisible] = useState(false);
   const [passphraseVisible, setPassphraseVisible] = useState(false);
@@ -288,7 +307,10 @@ export function ServerFormDialog({ initial, onSave, onClose }: Props) {
                       className="input"
                       type={passwordVisible ? "text" : "password"}
                       value={password}
-                      onChange={(e) => setPassword(e.target.value)}
+                      onChange={(e) => {
+                        credentialEditedRef.current = true;
+                        setPassword(e.target.value);
+                      }}
                       placeholder="连接密码"
                     />
                     <button
@@ -310,7 +332,10 @@ export function ServerFormDialog({ initial, onSave, onClose }: Props) {
                         className={`textarea${privateKeyVisible ? "" : " secret-masked"}`}
                         rows={4}
                         value={privateKey}
-                        onChange={(e) => setPrivateKey(e.target.value)}
+                        onChange={(e) => {
+                          credentialEditedRef.current = true;
+                          setPrivateKey(e.target.value);
+                        }}
                         placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
                       />
                       <button

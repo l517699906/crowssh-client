@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { ArrowDown, Database, MessagesSquare, Terminal } from "lucide-react";
 import type { CommandApprovalDecision } from "../../api/agent";
 import type { ChatTurn, ToolTranscriptItem } from "../../types";
@@ -23,7 +23,7 @@ const SUGGESTIONS: Record<"SSH" | "DB", string[]> = {
   DB: ["列出当前库的所有表", "说明某张表的结构和索引", "帮我写一条统计查询", "检查慢查询的可能原因"],
 };
 
-export function MessageList({ turns, onApprovalDecision, context, onSuggestion }: Props) {
+export const MessageList = memo(function MessageList({ turns, onApprovalDecision, context, onSuggestion }: Props) {
   const listRef = useRef<HTMLDivElement>(null);
   const followsOutputRef = useRef(true);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
@@ -109,4 +109,4 @@ export function MessageList({ turns, onApprovalDecision, context, onSuggestion }
       )}
     </div>
   );
-}
+});

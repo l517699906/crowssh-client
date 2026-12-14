@@ -22,6 +22,10 @@
     "src/lib/chatTarget.ts",
     "src/lib/chatHistoryPolicy.ts",
     "src/lib/databaseExecutionMerge.ts",
-    "src/lib/sqlHistoryPolicy.ts"
+    "src/lib/sqlHistoryPolicy.ts",
+    "src/lib/dbTableStaging.ts",
+    "src/lib/dbTableQuery.ts",
+    "src/store/dbTableWorkspaceStore.ts",
+    "src/lib/terminalActivity.ts"
   ]
 }

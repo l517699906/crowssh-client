@@ -58,9 +58,13 @@ export function parseChatStreamLine(line: string): ChatStreamEvent | null {
   const normalized = line.startsWith("data:") ? line.slice(5).trim() : line.trim();
   if (!normalized || normalized.startsWith(":")) return null;
 
-  const value = JSON.parse(normalized) as Record<string, unknown>;
-  if (!value || typeof value.event !== "string") return null;
-  return value as unknown as ChatStreamEvent;
+  try {
+    const value = JSON.parse(normalized) as Record<string, unknown>;
+    if (!value || typeof value.event !== "string") return null;
+    return value as unknown as ChatStreamEvent;
+  } catch {
+    return null;
+  }
 }
 
 export function splitChatStreamLines(buffer: string, done: boolean) {

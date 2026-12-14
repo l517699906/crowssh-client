@@ -36,6 +36,8 @@ interface LayoutState extends Persisted {
   toggleRight: () => void;
   setLeftWidth: (w: number) => void;
   setRightWidth: (w: number) => void;
+  nudgeLeftWidth: (dx: number) => void;
+  nudgeRightWidth: (dx: number) => void;
   reset: () => void;
 }
 
@@ -54,23 +56,40 @@ const firstVisiblePane = (
   return "right";
 };
 
-function persist(s: LayoutState) {
-  const {
-    activeView,
-    leftVisible,
-    terminalVisible,
-    rightVisible,
-    leftWidth,
-    rightWidth,
-  } = s;
-  save<Persisted>(KEY, {
-    activeView,
-    leftVisible,
-    terminalVisible,
-    rightVisible,
-    leftWidth,
-    rightWidth,
-  });
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingPersistSnapshot: Persisted | null = null;
+
+function toPersisted(s: Pick<Persisted, "activeView" | "leftVisible" | "terminalVisible" | "rightVisible" | "leftWidth" | "rightWidth">): Persisted {
+  return {
+    activeView: s.activeView,
+    leftVisible: s.leftVisible,
+    terminalVisible: s.terminalVisible,
+    rightVisible: s.rightVisible,
+    leftWidth: s.leftWidth,
+    rightWidth: s.rightWidth,
+  };
+}
+
+function persist(s: LayoutState, immediate = true) {
+  const snapshot = toPersisted(s);
+  if (immediate) {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    pendingPersistSnapshot = null;
+    save<Persisted>(KEY, snapshot);
+    return;
+  }
+  pendingPersistSnapshot = snapshot;
+  if (persistTimer !== null) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    if (pendingPersistSnapshot) {
+      save<Persisted>(KEY, pendingPersistSnapshot);
+      pendingPersistSnapshot = null;
+    }
+  }, 250);
 }
 
 export const useLayoutStore = create<LayoutState>((set) => ({
@@ -156,14 +175,34 @@ export const useLayoutStore = create<LayoutState>((set) => ({
     }),
   setLeftWidth: (w) =>
     set((s) => {
-      const n = { leftWidth: clamp(w, 180, 480) };
-      persist({ ...s, ...n });
+      const leftWidth = clamp(w, 180, 480);
+      if (leftWidth === s.leftWidth) return s;
+      const n = { leftWidth };
+      persist({ ...s, ...n }, false);
       return n;
     }),
   setRightWidth: (w) =>
     set((s) => {
-      const n = { rightWidth: clamp(w, 300, 600) };
-      persist({ ...s, ...n });
+      const rightWidth = clamp(w, 300, 600);
+      if (rightWidth === s.rightWidth) return s;
+      const n = { rightWidth };
+      persist({ ...s, ...n }, false);
+      return n;
+    }),
+  nudgeLeftWidth: (dx) =>
+    set((s) => {
+      const leftWidth = clamp(s.leftWidth + dx, 180, 480);
+      if (leftWidth === s.leftWidth) return s;
+      const n = { leftWidth };
+      persist({ ...s, ...n }, false);
+      return n;
+    }),
+  nudgeRightWidth: (dx) =>
+    set((s) => {
+      const rightWidth = clamp(s.rightWidth + dx, 300, 600);
+      if (rightWidth === s.rightWidth) return s;
+      const n = { rightWidth };
+      persist({ ...s, ...n }, false);
       return n;
     }),
   reset: () =>
