@@ -77,6 +77,10 @@ export function resizeTerminal(payload: TerminalResizePayload) {
   return post<void>(`${BASE}/resize`, payload);
 }
 
+export function updateTerminalCwd(sessionId: string, cwd: string) {
+  return post<void>(`${BASE}/cwd`, { sessionId, cwd });
+}
+
 export function closeTerminal(sessionId: string) {
   return post<void>(`${BASE}/close`, undefined, { sessionId });
 }

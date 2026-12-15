@@ -26,6 +26,7 @@
     "src/lib/dbTableStaging.ts",
     "src/lib/dbTableQuery.ts",
     "src/store/dbTableWorkspaceStore.ts",
-    "src/lib/terminalActivity.ts"
+    "src/lib/terminalActivity.ts",
+    "src/lib/osc7.ts"
   ]
 }

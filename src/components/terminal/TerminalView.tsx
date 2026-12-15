@@ -4,12 +4,20 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import * as sshApi from "../../api/sshConnection";
 import {
+  isNativeSshSupported,
+  nativeSshConnect,
+  nativeSshDisconnect,
+  nativeSshResize,
+  nativeSshSendInput,
+} from "../../api/nativeSsh";
+import {
   closeTerminal,
   createTerminalWebSocket,
   readOutput,
   openTerminal,
   resizeTerminal,
   TerminalWebSocketTicketError,
+  updateTerminalCwd,
   writeInput,
 } from "../../api/terminal";
 import {
@@ -19,9 +27,10 @@ import {
   terminalInputFrame,
   terminalResizeFrame,
 } from "../../api/terminalWebSocketProtocol";
+import { parseOsc7WorkingDirectory } from "../../lib/osc7";
 import { clearTerminalInput, markTerminalInput } from "../../lib/terminalActivity";
 import { recordTerminalDiagnostic } from "../../lib/terminalDiagnostics";
-import type { ServerConfig, SessionStatus, TerminalSession } from "../../types";
+import type { AuthArg, ServerConfig, SessionStatus, TerminalSession } from "../../types";
 import { useThemeStore } from "../../store/themeStore";
 import { useWorkspaceStore } from "../../store/workspaceStore";
 import { buildXtermTheme } from "../../theme/themes";
@@ -31,6 +40,7 @@ import type { TerminalEnhancements } from "./terminalEnhancements";
 const INPUT_FLUSH_DELAY = 10;
 const ACK_FLUSH_DELAY = 120;
 const ACK_CHAR_THRESHOLD = 16_384;
+const CWD_SYNC_DELAY = 250;
 const RESIZE_DELAY = 180;
 const SCROLL_SYNC_DELAY = 300;
 const RECONNECT_BASE_DELAY = 500;
@@ -39,11 +49,6 @@ const HEARTBEAT_INTERVAL = 10_000;
 const HEARTBEAT_TIMEOUT = 30_000;
 const WS_FALLBACK_ATTEMPTS = 3;
 const HTTP_POLL_INTERVAL = 50;
-
-export interface TerminalTransportInfo {
-  transport: "ws" | "http";
-  rttMs: number | null;
-}
 
 interface Props {
   session: TerminalSession;
@@ -54,7 +59,6 @@ interface Props {
   setBackendSessionId: (id: string, backendSessionId?: string) => void;
   onConnected: () => void;
   onHostKeyChallenge: (challenge: sshApi.SshHostKeyStatusDTO) => void;
-  onTransportChange?: (id: string, info: TerminalTransportInfo) => void;
 }
 
 export interface TerminalViewHandle {
@@ -76,7 +80,6 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
     setBackendSessionId,
     onConnected,
     onHostKeyChallenge,
-    onTransportChange,
   },
   ref,
 ) {
@@ -84,7 +87,11 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const enhancementsRef = useRef<TerminalEnhancements | null>(null);
+  const nativeSessionIdRef = useRef<string | null>(null);
+  const nativeUnlistenRef = useRef<(() => void) | null>(null);
   const backendSessionIdRef = useRef<string | null>(null);
+  const controlPlaneActiveRef = useRef(false);
+  const lastCwdRef = useRef<string | null>(null);
   const webSocketRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -94,19 +101,18 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
   const resizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cwdSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingAckSeqRef = useRef<number | null>(null);
   const unackedCharsRef = useRef(0);
   const viewportLineRef = useRef(0);
   const lastSizeRef = useRef({ cols: 0, rows: 0 });
   const lifecycleRef = useRef(0);
   const disconnectConnectionOnDisposeRef = useRef(disconnectConnectionOnDispose);
-  const onTransportChangeRef = useRef(onTransportChange);
   const stoppedRef = useRef(false);
   const httpFallbackRef = useRef(false);
   const manuallyDisconnectedRef = useRef(false);
   const termTokens = useThemeStore((state) => state.tokens.terminal);
   disconnectConnectionOnDisposeRef.current = disconnectConnectionOnDispose;
-  onTransportChangeRef.current = onTransportChange;
 
   const stopTimers = () => {
     if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
@@ -116,6 +122,7 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
     if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
     if (scrollSyncTimerRef.current) clearTimeout(scrollSyncTimerRef.current);
     if (ackTimerRef.current) clearTimeout(ackTimerRef.current);
+    if (cwdSyncTimerRef.current) clearTimeout(cwdSyncTimerRef.current);
     reconnectTimerRef.current = null;
     pollTimerRef.current = null;
     heartbeatTimerRef.current = null;
@@ -123,9 +130,20 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
     resizeTimerRef.current = null;
     scrollSyncTimerRef.current = null;
     ackTimerRef.current = null;
+    cwdSyncTimerRef.current = null;
     pendingAckSeqRef.current = null;
     unackedCharsRef.current = 0;
     inputBufferRef.current = [];
+  };
+
+  const cleanupNativeSession = () => {
+    const nativeSessionId = nativeSessionIdRef.current;
+    nativeSessionIdRef.current = null;
+    nativeUnlistenRef.current?.();
+    nativeUnlistenRef.current = null;
+    if (nativeSessionId) {
+      void nativeSshDisconnect(nativeSessionId).catch(() => undefined);
+    }
   };
 
   const disconnect = async (disconnectConnection = disconnectConnectionOnDisposeRef.current) => {
@@ -143,12 +161,15 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
     }
     stoppedRef.current = true;
     stopTimers();
+    cleanupNativeSession();
     webSocketRef.current = null;
     if (webSocket && webSocket.readyState < WebSocket.CLOSING) {
       webSocket.close(1000, "manual disconnect");
     }
 
     const backendSessionId = backendSessionIdRef.current;
+    const hadControlPlane = controlPlaneActiveRef.current;
+    controlPlaneActiveRef.current = false;
     recordTerminalDiagnostic({
       event: "terminal_manual_disconnect",
       frontendSessionId: session.id,
@@ -160,9 +181,10 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
     const closeResponse = backendSessionId
       ? await closeTerminal(backendSessionId)
       : null;
-    const disconnectResponse = disconnectConnection
-      ? await sshApi.disconnect(server.id)
-      : null;
+    const disconnectResponse =
+      disconnectConnection && (hadControlPlane || Boolean(backendSessionId))
+        ? await sshApi.disconnect(server.id)
+        : null;
     manuallyDisconnectedRef.current = true;
 
     if (closeResponse && closeResponse.code !== "0000") {
@@ -239,18 +261,23 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
       diagnostic("terminal_disconnected", { message });
       stoppedRef.current = true;
       stopTimers();
+      cleanupNativeSession();
       const webSocket = webSocketRef.current;
       webSocketRef.current = null;
       if (webSocket && webSocket.readyState < WebSocket.CLOSING) {
         webSocket.close(1000, "terminal disconnected");
       }
       const backendSessionId = backendSessionIdRef.current;
+      const hadControlPlane = controlPlaneActiveRef.current;
+      controlPlaneActiveRef.current = false;
       backendSessionIdRef.current = null;
       if (backendSessionId) void closeTerminal(backendSessionId);
       setBackendSessionId(session.id, undefined);
       setStatus(session.id, "disconnected");
       term.write(`\r\n\x1b[33m[${message}]\x1b[0m\r\n`);
-      if (disconnectConnectionOnDisposeRef.current) void sshApi.disconnect(server.id);
+      if (disconnectConnectionOnDisposeRef.current && (hadControlPlane || Boolean(backendSessionId))) {
+        void sshApi.disconnect(server.id);
+      }
     };
 
     let reconnectAttempt = 0;
@@ -297,7 +324,6 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
       if (httpFallback || stoppedRef.current) return;
       httpFallback = true;
       httpFallbackRef.current = true;
-      onTransportChangeRef.current?.(session.id, { transport: "http", rttMs: null });
       // HTTP 兼容模式只是传输层降级，必须等首次轮询成功后才能确认服务端仍可用。
       setStatus(session.id, "connecting");
       diagnostic("ws_fallback_http", { attempts: reconnectAttempt });
@@ -378,7 +404,6 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
             case "ready":
               reconnectAttempt = 0;
               setStatus(session.id, "connected");
-              onTransportChangeRef.current?.(session.id, { transport: "ws", rttMs: null });
               diagnostic("ws_ready", {
                 serverSeq: frame.serverSeq,
                 replayTruncated: frame.replayTruncated,
@@ -393,7 +418,6 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
               if (term.cols > 0 && term.rows > 0) {
                 webSocket.send(terminalResizeFrame(term.cols, term.rows));
               }
-              webSocket.send(terminalHeartbeatFrame("ping", Date.now()));
               flushInput();
               term.focus();
               break;
@@ -415,13 +439,7 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
             case "ping":
               webSocket.send(terminalHeartbeatFrame("pong", frame.timestamp));
               break;
-            case "pong": {
-              const rtt = Math.round(Date.now() - frame.timestamp);
-              if (rtt >= 0 && rtt < 60_000) {
-                onTransportChangeRef.current?.(session.id, { transport: "ws", rttMs: rtt });
-              }
-              break;
-            }
+            case "pong":
             case "input_ack":
               break;
             case "error":
@@ -500,9 +518,34 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
       }
     };
 
+    const osc7Disposable = term.parser.registerOscHandler(7, (data) => {
+      const cwd = parseOsc7WorkingDirectory(data);
+      if (!cwd || cwd === lastCwdRef.current) return false;
+      lastCwdRef.current = cwd;
+      if (cwdSyncTimerRef.current !== null) clearTimeout(cwdSyncTimerRef.current);
+      cwdSyncTimerRef.current = setTimeout(() => {
+        cwdSyncTimerRef.current = null;
+        const backendSessionId = backendSessionIdRef.current;
+        if (backendSessionId && isCurrentLifecycle() && !stoppedRef.current) {
+          void updateTerminalCwd(backendSessionId, cwd).catch(() => undefined);
+        }
+      }, CWD_SYNC_DELAY);
+      return false;
+    });
+
     const dataDisposable = term.onData((data) => {
-      if (stoppedRef.current || !backendSessionIdRef.current) return;
+      if (stoppedRef.current) return;
       markTerminalInput(server.id);
+      const nativeSessionId = nativeSessionIdRef.current;
+      if (nativeSessionId) {
+        void nativeSshSendInput(nativeSessionId, data).catch((reason) => {
+          diagnostic("native_input_error", {
+            message: reason instanceof Error ? reason.message : String(reason),
+          });
+        });
+        return;
+      }
+      if (!backendSessionIdRef.current) return;
       inputBufferRef.current.push(data);
       if (!httpFallback && webSocketRef.current?.readyState === WebSocket.OPEN) {
         void flushInput();
@@ -523,9 +566,10 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
 
     const sendResize = () => {
       resizeTimerRef.current = null;
+      const nativeSessionId = nativeSessionIdRef.current;
       const webSocket = webSocketRef.current;
       const backendSessionId = backendSessionIdRef.current;
-      if (stoppedRef.current || !backendSessionId) return;
+      if (stoppedRef.current || (!nativeSessionId && !backendSessionId)) return;
       try {
         fit.fit();
         const nextSize = { cols: term.cols, rows: term.rows };
@@ -538,10 +582,16 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
           return;
         }
         lastSizeRef.current = nextSize;
-        if (httpFallback) {
-          void resizeTerminal({ sessionId: backendSessionId, ...nextSize });
-        } else if (webSocket?.readyState === WebSocket.OPEN) {
-          webSocket.send(terminalResizeFrame(nextSize.cols, nextSize.rows));
+        if (nativeSessionId) {
+          void nativeSshResize(nativeSessionId, nextSize.cols, nextSize.rows).catch(() => undefined);
+          return;
+        }
+        if (backendSessionId) {
+          if (httpFallback) {
+            void resizeTerminal({ sessionId: backendSessionId, ...nextSize });
+          } else if (webSocket?.readyState === WebSocket.OPEN) {
+            webSocket.send(terminalResizeFrame(nextSize.cols, nextSize.rows));
+          }
         }
       } catch {
         // 容器不可见时 xterm 可能无法计算尺寸。
@@ -554,25 +604,80 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
     });
     resizeObserver.observe(hostRef.current);
 
-    const connect = async () => {
+    const connectViaBackendRelay = async () => {
+      controlPlaneActiveRef.current = true;
+      const connectResponse = await sshApi.connect(server.id);
+      if (
+        (connectResponse.code === "SSH_HOST_KEY_UNTRUSTED" || connectResponse.code === "SSH_HOST_KEY_CHANGED")
+        && connectResponse.data?.fingerprint
+      ) {
+        onHostKeyChallenge(connectResponse.data);
+      }
+      if (connectResponse.code !== "0000") {
+        throw responseError(connectResponse.info, "SSH 连接失败");
+      }
+      if (!isCurrentLifecycle() || stoppedRef.current) {
+        if (
+          lifecycleRef.current === lifecycleId &&
+          disconnectConnectionOnDisposeRef.current
+        ) {
+          void sshApi.disconnect(server.id);
+        }
+        return;
+      }
+
+      const openResponse = await openTerminal({
+        connectionId: server.id,
+        cols: term.cols,
+        rows: term.rows,
+      });
+      if (openResponse.code !== "0000" || !openResponse.data) {
+        throw responseError(openResponse.info, "打开终端失败");
+      }
+      if (!isCurrentLifecycle() || stoppedRef.current) {
+        void closeTerminal(openResponse.data.sessionId);
+        if (
+          lifecycleRef.current === lifecycleId &&
+          disconnectConnectionOnDisposeRef.current
+        ) {
+          void sshApi.disconnect(server.id);
+        }
+        return;
+      }
+
+      backendSessionIdRef.current = openResponse.data.sessionId;
+      setBackendSessionId(session.id, openResponse.data.sessionId);
+      if (openResponse.data.initialOutput) term.write(openResponse.data.initialOutput);
+      diagnostic("terminal_opened", { connectionId: server.id });
+      heartbeatTimerRef.current = setInterval(() => {
+        const webSocket = webSocketRef.current;
+        if (webSocket?.readyState !== WebSocket.OPEN) return;
+        const silence = Date.now() - lastReceivedAt;
+        if (silence >= HEARTBEAT_TIMEOUT) {
+          diagnostic("ws_heartbeat_timeout", { silence });
+          webSocket.close(4000, "heartbeat timeout");
+          return;
+        }
+        webSocket.send(terminalHeartbeatFrame("ping", Date.now()));
+      }, HEARTBEAT_INTERVAL);
+      await connectSocket();
+    };
+
+    const attachBackendControlPlane = async () => {
+      controlPlaneActiveRef.current = true;
       try {
         const connectResponse = await sshApi.connect(server.id);
-        if (
-          (connectResponse.code === "SSH_HOST_KEY_UNTRUSTED" || connectResponse.code === "SSH_HOST_KEY_CHANGED")
-          && connectResponse.data?.fingerprint
-        ) {
-          onHostKeyChallenge(connectResponse.data);
-        }
-        if (connectResponse.code !== "0000") {
-          throw responseError(connectResponse.info, "SSH 连接失败");
-        }
         if (!isCurrentLifecycle() || stoppedRef.current) {
-          if (
-            lifecycleRef.current === lifecycleId &&
-            disconnectConnectionOnDisposeRef.current
-          ) {
+          if (connectResponse.code === "0000" && disconnectConnectionOnDisposeRef.current) {
             void sshApi.disconnect(server.id);
           }
+          return;
+        }
+        if (connectResponse.code !== "0000") {
+          diagnostic("control_plane_connect_failed", {
+            code: connectResponse.code,
+            info: connectResponse.info,
+          });
           return;
         }
 
@@ -581,46 +686,130 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
           cols: term.cols,
           rows: term.rows,
         });
-        if (openResponse.code !== "0000" || !openResponse.data) {
-          throw responseError(openResponse.info, "打开终端失败");
-        }
         if (!isCurrentLifecycle() || stoppedRef.current) {
-          void closeTerminal(openResponse.data.sessionId);
-          if (
-            lifecycleRef.current === lifecycleId &&
-            disconnectConnectionOnDisposeRef.current
-          ) {
+          if (openResponse.code === "0000" && openResponse.data) {
+            void closeTerminal(openResponse.data.sessionId);
+          }
+          if (disconnectConnectionOnDisposeRef.current) {
             void sshApi.disconnect(server.id);
           }
           return;
         }
+        if (openResponse.code !== "0000" || !openResponse.data) {
+          diagnostic("control_plane_open_failed", {
+            code: openResponse.code,
+            info: openResponse.info,
+          });
+          return;
+        }
 
-        backendSessionIdRef.current = openResponse.data.sessionId;
-        setBackendSessionId(session.id, openResponse.data.sessionId);
-        if (openResponse.data.initialOutput) term.write(openResponse.data.initialOutput);
-        diagnostic("terminal_opened", { connectionId: server.id });
-        heartbeatTimerRef.current = setInterval(() => {
-          const webSocket = webSocketRef.current;
-          if (webSocket?.readyState !== WebSocket.OPEN) return;
-          const silence = Date.now() - lastReceivedAt;
-          if (silence >= HEARTBEAT_TIMEOUT) {
-            diagnostic("ws_heartbeat_timeout", { silence });
-            webSocket.close(4000, "heartbeat timeout");
+        const backendId = openResponse.data.sessionId;
+        backendSessionIdRef.current = backendId;
+        setBackendSessionId(session.id, backendId);
+        if (lastCwdRef.current) {
+          void updateTerminalCwd(backendId, lastCwdRef.current).catch(() => undefined);
+        }
+        diagnostic("control_plane_ready", { connectionId: server.id });
+        onConnected();
+      } catch (reason) {
+        if (!isCurrentLifecycle() || stoppedRef.current) return;
+        diagnostic("control_plane_unavailable", {
+          message: reason instanceof Error ? reason.message : String(reason),
+        });
+      }
+    };
+
+    const connect = async () => {
+      try {
+        if (isNativeSshSupported()) {
+          const nativeSessionId = `${session.id}:${lifecycleId}`;
+          const inMemoryAuth: AuthArg | undefined =
+            server.authType === "password"
+              ? server.password
+                ? { type: "password", password: server.password }
+                : undefined
+              : server.privateKey
+                ? {
+                    type: "key",
+                    privateKey: server.privateKey,
+                    passphrase: server.passphrase,
+                  }
+                : undefined;
+
+          const { outcome, unlistenClosed } = await nativeSshConnect({
+            sessionId: nativeSessionId,
+            connectionId: server.id,
+            host: server.host,
+            port: server.port,
+            username: server.username,
+            auth: inMemoryAuth,
+            expectedFingerprint: server.hostKeyFingerprint,
+            cols: term.cols,
+            rows: term.rows,
+            connectionTimeout: server.connectionTimeout,
+            keepaliveInterval: server.keepAliveInterval,
+            compression: server.compression,
+            startupCommand: server.startupCommand,
+            onOutput: (chunk) => {
+              if (!isCurrentLifecycle() || stoppedRef.current) return;
+              term.write(chunk);
+            },
+            onClosed: () => {
+              if (!isCurrentLifecycle() || stoppedRef.current) return;
+              markDisconnected("远程终端会话已关闭");
+            },
+          });
+
+          if (!isCurrentLifecycle() || stoppedRef.current) {
+            unlistenClosed();
+            if (outcome.status === "connected") {
+              void nativeSshDisconnect(nativeSessionId).catch(() => undefined);
+            }
             return;
           }
-          webSocket.send(terminalHeartbeatFrame("ping", Date.now()));
-        }, HEARTBEAT_INTERVAL);
-        await connectSocket();
+
+          if (outcome.status === "hostKeyChallenge") {
+            onHostKeyChallenge({
+              fingerprint: outcome.fingerprint,
+              algorithm: outcome.algorithm,
+              changed: outcome.changed,
+            });
+            throw new Error(
+              outcome.changed ? "SSH 主机密钥已变化，连接已拒绝" : "SSH 主机密钥尚未信任，请核对指纹后确认",
+            );
+          }
+
+          if (outcome.status === "connected") {
+            nativeSessionIdRef.current = nativeSessionId;
+            nativeUnlistenRef.current = unlistenClosed;
+            hasConnected = true;
+            setStatus(session.id, "connected");
+            diagnostic("native_ssh_connected", {
+              connectionId: server.id,
+              connectRttMs: outcome.connectRttMs,
+            });
+            term.focus();
+            void attachBackendControlPlane();
+            return;
+          }
+
+          diagnostic("native_ssh_fallback_no_credentials", { connectionId: server.id });
+        }
+
+        await connectViaBackendRelay();
       } catch (reason) {
         if (!isCurrentLifecycle() || stoppedRef.current) return;
         stoppedRef.current = true;
         stopTimers();
+        cleanupNativeSession();
         setBackendSessionId(session.id, undefined);
         const message = reason instanceof Error ? reason.message : String(reason);
         diagnostic("terminal_connect_error", { message });
         setStatus(session.id, "error", message);
         term.write(`\r\n\x1b[31m连接失败: ${message}\x1b[0m\r\n`);
-        if (disconnectConnectionOnDisposeRef.current) void sshApi.disconnect(server.id);
+        if (disconnectConnectionOnDisposeRef.current && controlPlaneActiveRef.current) {
+          void sshApi.disconnect(server.id);
+        }
       }
     };
 
@@ -637,18 +826,29 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
       if (webSocket && webSocket.readyState < WebSocket.CLOSING) {
         webSocket.close(1000, "component disposed");
       }
+      osc7Disposable.dispose();
       dataDisposable.dispose();
       scrollDisposable.dispose();
       enhancementsRef.current?.dispose();
       resizeObserver.disconnect();
 
+      const nativeSessionId = nativeSessionIdRef.current;
+      nativeSessionIdRef.current = null;
+      nativeUnlistenRef.current?.();
+      nativeUnlistenRef.current = null;
+
       const backendSessionId = backendSessionIdRef.current;
+      const hadControlPlane = controlPlaneActiveRef.current;
+      controlPlaneActiveRef.current = false;
       diagnostic("terminal_component_disposed");
       backendSessionIdRef.current = null;
       setBackendSessionId(session.id, undefined);
       if (!manuallyDisconnectedRef.current) {
+        if (nativeSessionId) void nativeSshDisconnect(nativeSessionId).catch(() => undefined);
         if (backendSessionId) void closeTerminal(backendSessionId);
-        if (disconnectConnectionOnDisposeRef.current) void sshApi.disconnect(server.id);
+        if (disconnectConnectionOnDisposeRef.current && (hadControlPlane || Boolean(backendSessionId))) {
+          void sshApi.disconnect(server.id);
+        }
       }
 
       term.dispose();
@@ -671,22 +871,28 @@ export const TerminalView = forwardRef<TerminalViewHandle, Props>(function Termi
           viewportLineRef.current ||
           (useWorkspaceStore.getState().workspaces[session.id]?.terminalViewportLine ?? 0);
         term.scrollToLine(viewportLine);
+        const nativeSessionId = nativeSessionIdRef.current;
         const webSocket = webSocketRef.current;
         const backendSessionId = backendSessionIdRef.current;
         const nextSize = { cols: term.cols, rows: term.rows };
         if (
-          backendSessionId &&
-          (webSocket?.readyState === WebSocket.OPEN || httpFallbackRef.current) &&
+          (nativeSessionId ||
+            (backendSessionId &&
+              (webSocket?.readyState === WebSocket.OPEN || httpFallbackRef.current))) &&
           nextSize.cols > 0 &&
           nextSize.rows > 0 &&
           (nextSize.cols !== lastSizeRef.current.cols ||
             nextSize.rows !== lastSizeRef.current.rows)
         ) {
           lastSizeRef.current = nextSize;
-          if (httpFallbackRef.current) {
-            void resizeTerminal({ sessionId: backendSessionId, ...nextSize });
-          } else {
-            webSocket?.send(terminalResizeFrame(nextSize.cols, nextSize.rows));
+          if (nativeSessionId) {
+            void nativeSshResize(nativeSessionId, nextSize.cols, nextSize.rows).catch(() => undefined);
+          } else if (backendSessionId) {
+            if (httpFallbackRef.current) {
+              void resizeTerminal({ sessionId: backendSessionId, ...nextSize });
+            } else {
+              webSocket?.send(terminalResizeFrame(nextSize.cols, nextSize.rows));
+            }
           }
         }
         term.focus();

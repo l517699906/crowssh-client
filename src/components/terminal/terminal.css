@@ -151,23 +151,6 @@
   color: var(--fg-disabled);
 }
 
-.terminal-transport-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  color: var(--fg-muted);
-}
-
-.terminal-transport-pill.warn {
-  color: var(--warning);
-  border-color: color-mix(in srgb, var(--warning) 40%, transparent);
-  background: color-mix(in srgb, var(--warning) 10%, transparent);
-}
-
 .terminal-toolbar-actions {
   flex-shrink: 0;
 }

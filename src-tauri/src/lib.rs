@@ -1,5 +1,6 @@
 mod ai_secrets;
 mod device_identity;
+mod ssh;
 mod ssh_secrets;
 
 #[tauri::command]
@@ -11,6 +12,7 @@ fn restart_app(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<()
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(ssh::AppState::default())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             #[cfg(desktop)]
@@ -29,6 +31,10 @@ pub fn run() {
             ssh_secrets::ssh_credentials_save,
             ssh_secrets::ssh_credentials_read,
             ssh_secrets::ssh_credentials_delete,
+            ssh::ssh_connect,
+            ssh::ssh_send_input,
+            ssh::ssh_resize,
+            ssh::ssh_disconnect,
             restart_app
         ])
         .run(tauri::generate_context!())

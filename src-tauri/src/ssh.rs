@@ -1,21 +1,25 @@
-// CrowSSH · 真实 SSH 交互式终端后端
-// 基于 russh 0.62：连接 -> 认证 -> 请求 PTY + shell -> 拆分读写半 ->
-// 后台 task 把 SSH 输出以原始字节(ArrayBuffer)推给前端，命令处理器负责输入/resize。
+// CrowSSH · 桌面端直连 SSH 交互终端引擎
+// 基于 russh 0.62 + Tokio TcpStream (TCP_NODELAY) + 有序输入队列 + OS Keychain 凭据直读
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use russh::client::{self, Handle};
 use russh::keys::{decode_secret_key, ssh_key, PrivateKeyWithHashAlg};
-use russh::{compression, ChannelMsg, ChannelWriteHalf, Disconnect, Preferred};
+use russh::{compression, ChannelMsg, Disconnect, Preferred};
 use tauri::async_runtime::JoinHandle;
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, State, WebviewWindow};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc::{self, UnboundedSender};
+
+use crate::device_identity::require_main_window;
+use crate::ssh_secrets::{read_credentials_sync, SshCredentials};
 
 type SessionId = String;
 
-/// 前端传入的认证参数（与 TS 联合类型对应）
+/// 前端传入的可选认证参数（仅当用户未持久化密码到 Keychain 时在内存态传入）
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum AuthArg {
@@ -23,16 +27,61 @@ pub enum AuthArg {
         password: String,
     },
     Key {
-        private_key: String,          // PEM 私钥内容
-        passphrase: Option<String>,   // 可选口令
+        #[serde(rename = "privateKey")]
+        private_key: String,
+        passphrase: Option<String>,
     },
 }
 
-/// 单个 SSH 会话：保留 handle 维持连接，写半供输入/resize，reader_task 泵出输出
+impl From<SshCredentials> for AuthArg {
+    fn from(value: SshCredentials) -> Self {
+        match value {
+            SshCredentials::Password { password } => AuthArg::Password { password },
+            SshCredentials::Key {
+                private_key,
+                passphrase,
+            } => AuthArg::Key {
+                private_key,
+                passphrase,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HostKeyChallenge {
+    pub fingerprint: String,
+    pub algorithm: String,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum SshConnectOutcome {
+    Connected {
+        #[serde(rename = "connectRttMs")]
+        connect_rtt_ms: u64,
+    },
+    HostKeyChallenge {
+        fingerprint: String,
+        algorithm: String,
+        changed: bool,
+    },
+    CredentialsUnavailable,
+}
+
+enum SessionCommand {
+    Input(Vec<u8>),
+    Resize { cols: u32, rows: u32 },
+    Close,
+}
+
+/// 单个本地直连 SSH 会话
 struct SshSession {
     handle: Handle<ClientHandler>,
-    writer: Arc<ChannelWriteHalf<client::Msg>>,
+    command_tx: UnboundedSender<SessionCommand>,
     reader_task: JoinHandle<()>,
+    writer_task: JoinHandle<()>,
 }
 
 #[derive(Clone, Default)]
@@ -40,11 +89,9 @@ pub struct AppState {
     sessions: Arc<Mutex<HashMap<SessionId, SshSession>>>,
 }
 
-/// SSH 客户端回调处理器
 struct ClientHandler {
-    host: String,
-    port: u16,
-    strict_host_key_check: bool,
+    expected_fingerprint: Option<String>,
+    rejection: Arc<Mutex<Option<HostKeyChallenge>>>,
 }
 
 impl client::Handler for ClientHandler {
@@ -54,20 +101,55 @@ impl client::Handler for ClientHandler {
         &mut self,
         server_public_key: &ssh_key::PublicKey,
     ) -> Result<bool, Self::Error> {
-        if !self.strict_host_key_check {
-            return Ok(true);
-        }
+        let presented = server_public_key
+            .fingerprint(ssh_key::HashAlg::Sha256)
+            .to_string();
+        let algorithm = server_public_key.algorithm().as_str().to_string();
 
-        Ok(russh::keys::check_known_hosts(
-            &self.host,
-            self.port,
-            server_public_key,
-        )
-        .unwrap_or(false))
+        match verify_pinned_fingerprint(
+            self.expected_fingerprint.as_deref(),
+            &presented,
+            &algorithm,
+        ) {
+            Ok(()) => Ok(true),
+            Err(challenge) => {
+                *self.rejection.lock().unwrap() = Some(challenge);
+                Ok(false)
+            }
+        }
     }
 }
 
-fn client_config(keepalive_interval: Option<u64>, enable_compression: bool) -> client::Config {
+fn normalize_fingerprint(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.trim_end_matches('=').to_string())
+}
+
+fn verify_pinned_fingerprint(
+    expected: Option<&str>,
+    presented: &str,
+    algorithm: &str,
+) -> Result<(), HostKeyChallenge> {
+    let normalized_presented = normalize_fingerprint(Some(presented)).unwrap_or_default();
+    match normalize_fingerprint(expected) {
+        None => Err(HostKeyChallenge {
+            fingerprint: presented.to_string(),
+            algorithm: algorithm.to_string(),
+            changed: false,
+        }),
+        Some(pinned) if pinned == normalized_presented => Ok(()),
+        Some(_) => Err(HostKeyChallenge {
+            fingerprint: presented.to_string(),
+            algorithm: algorithm.to_string(),
+            changed: true,
+        }),
+    }
+}
+
+fn client_config(keepalive_interval: u64, enable_compression: bool) -> client::Config {
     let preferred = if enable_compression {
         Preferred {
             compression: Cow::Owned(vec![
@@ -84,18 +166,8 @@ fn client_config(keepalive_interval: Option<u64>, enable_compression: bool) -> c
     client::Config {
         preferred,
         inactivity_timeout: None,
-        keepalive_interval: keepalive_interval
-            .filter(|seconds| *seconds > 0)
-            .map(Duration::from_secs),
+        keepalive_interval: (keepalive_interval > 0).then(|| Duration::from_secs(keepalive_interval)),
         ..Default::default()
-    }
-}
-
-fn client_handler(host: &str, port: u16, strict_host_key_check: bool) -> ClientHandler {
-    ClientHandler {
-        host: host.to_owned(),
-        port,
-        strict_host_key_check,
     }
 }
 
@@ -136,74 +208,88 @@ async fn authenticate(
     Ok(())
 }
 
-/// 使用表单草稿验证 SSH 连通性与认证，不创建终端会话。
-#[tauri::command]
-pub async fn ssh_test_connection(
-    host: String,
-    port: u16,
-    username: String,
-    auth: AuthArg,
-    connection_timeout: u64,
-    compression: bool,
-    strict_host_key_check: bool,
-) -> Result<(), String> {
-    let config = Arc::new(client_config(None, compression));
-    let mut handle = tokio::time::timeout(
-        Duration::from_secs(connection_timeout.max(1)),
-        client::connect(
-            config,
-            (host.as_str(), port),
-            client_handler(&host, port, strict_host_key_check),
-        ),
-    )
-    .await
-    .map_err(|_| format!("连接超时（{} 秒）", connection_timeout.max(1)))?
-    .map_err(|e| format!("连接失败: {e}"))?;
-
-    authenticate(&mut handle, username, auth).await?;
-    let _ = handle
-        .disconnect(Disconnect::ByApplication, "connection test complete", "en")
-        .await;
-    Ok(())
-}
-
-/// 建立连接并开启交互式 shell
+/// 建立桌面端直连 SSH 连接并开启交互式 shell
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn ssh_connect(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     app: AppHandle,
     session_id: String,
+    connection_id: String,
     host: String,
     port: u16,
     username: String,
-    auth: AuthArg,
+    auth: Option<AuthArg>,
+    expected_fingerprint: Option<String>,
     cols: u16,
     rows: u16,
     connection_timeout: u64,
     keepalive_interval: u64,
     compression: bool,
     startup_command: Option<String>,
-    strict_host_key_check: bool,
     on_output: Channel,
-) -> Result<(), String> {
-    let config = Arc::new(client_config(Some(keepalive_interval), compression));
+) -> Result<SshConnectOutcome, String> {
+    require_main_window(&window)?;
+    if session_id.trim().is_empty() || host.trim().is_empty() || username.trim().is_empty() {
+        return Err("终端连接参数不完整".to_string());
+    }
 
-    // 连接 + 认证：全部在锁之外完成
-    let mut handle: Handle<ClientHandler> = tokio::time::timeout(
-        Duration::from_secs(connection_timeout.max(1)),
-        client::connect(
-            config,
-            (host.as_str(), port),
-            client_handler(&host, port, strict_host_key_check),
-        ),
+    let resolved_auth = match auth {
+        Some(provided) => provided,
+        None => {
+            let cid = connection_id.clone();
+            match tauri::async_runtime::spawn_blocking(move || read_credentials_sync(&cid))
+                .await
+                .map_err(|e| format!("读取本地 SSH 凭据失败: {e}"))??
+            {
+                Some(stored) => stored.into(),
+                None => return Ok(SshConnectOutcome::CredentialsUnavailable),
+            }
+        }
+    };
+
+    let timeout_duration = Duration::from_secs(connection_timeout.max(1));
+    let connect_started = Instant::now();
+    let stream = tokio::time::timeout(
+        timeout_duration,
+        TcpStream::connect((host.trim(), port)),
     )
     .await
     .map_err(|_| format!("连接超时（{} 秒）", connection_timeout.max(1)))?
     .map_err(|e| format!("连接失败: {e}"))?;
+    let connect_rtt_ms = connect_started.elapsed().as_millis() as u64;
+    let _ = stream.set_nodelay(true);
 
-    authenticate(&mut handle, username, auth).await?;
+    let rejection = Arc::new(Mutex::new(None));
+    let handler = ClientHandler {
+        expected_fingerprint,
+        rejection: rejection.clone(),
+    };
+    let config = Arc::new(client_config(keepalive_interval, compression));
 
-    // 打开会话通道，请求 PTY + 交互式登录 shell
+    let mut handle: Handle<ClientHandler> = match tokio::time::timeout(
+        timeout_duration,
+        client::connect_stream(config, stream, handler),
+    )
+    .await
+    {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(err)) => {
+            if let Some(challenge) = rejection.lock().unwrap().take() {
+                return Ok(SshConnectOutcome::HostKeyChallenge {
+                    fingerprint: challenge.fingerprint,
+                    algorithm: challenge.algorithm,
+                    changed: challenge.changed,
+                });
+            }
+            return Err(format!("SSH 握手失败: {err}"));
+        }
+        Err(_) => return Err(format!("SSH 握手超时（{} 秒）", connection_timeout.max(1))),
+    };
+
+    authenticate(&mut handle, username, resolved_auth).await?;
+
     let channel = handle
         .channel_open_session()
         .await
@@ -217,17 +303,50 @@ pub async fn ssh_connect(
         .await
         .map_err(|e| format!("请求 shell 失败: {e}"))?;
 
-    if let Some(command) = startup_command.filter(|command| !command.trim().is_empty()) {
+    if let Some(command) = startup_command.filter(|cmd| !cmd.trim().is_empty()) {
         channel
-            .data_bytes(format!("{}\n", command.trim()).into_bytes())
+            .data(format!("{}\n", command.trim()).as_bytes())
             .await
             .map_err(|e| format!("发送启动命令失败: {e}"))?;
     }
 
     let (mut read_half, write_half) = channel.split();
-    let writer = Arc::new(write_half);
+    let (command_tx, mut command_rx) = mpsc::unbounded_channel::<SessionCommand>();
 
-    // reader task：SSH 输出 -> 前端（原始字节，交由 xterm 解码 UTF-8）
+    let writer_task = tauri::async_runtime::spawn(async move {
+        let mut pending: Option<SessionCommand> = None;
+        while let Some(cmd) = match pending.take() {
+            Some(next) => Some(next),
+            None => command_rx.recv().await,
+        } {
+            match cmd {
+                SessionCommand::Input(mut bytes) => {
+                    while let Ok(next) = command_rx.try_recv() {
+                        match next {
+                            SessionCommand::Input(more) => bytes.extend_from_slice(&more),
+                            other => {
+                                pending = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    if write_half.data(&bytes[..]).await.is_err() {
+                        break;
+                    }
+                }
+                SessionCommand::Resize { cols, rows } => {
+                    if write_half.window_change(cols, rows, 0, 0).await.is_err() {
+                        break;
+                    }
+                }
+                SessionCommand::Close => {
+                    let _ = write_half.eof().await;
+                    break;
+                }
+            }
+        }
+    });
+
     let sessions = state.sessions.clone();
     let sid = session_id.clone();
     let reader_task = tauri::async_runtime::spawn(async move {
@@ -243,70 +362,126 @@ pub async fn ssh_connect(
                 _ => {}
             }
         }
-        // 服务器主动关闭时自清理并通知前端
-        sessions.lock().unwrap().remove(&sid);
-        let _ = app.emit(&format!("ssh://closed/{sid}"), ());
+        if let Some(removed) = sessions.lock().unwrap().remove(&sid) {
+            let _ = removed.command_tx.send(SessionCommand::Close);
+            removed.writer_task.abort();
+            let _ = app.emit(&format!("ssh://closed/{sid}"), ());
+        }
     });
 
-    state.sessions.lock().unwrap().insert(
+    let previous = state.sessions.lock().unwrap().insert(
         session_id,
         SshSession {
             handle,
-            writer,
+            command_tx,
             reader_task,
+            writer_task,
         },
     );
-    Ok(())
+    if let Some(old) = previous {
+        let _ = old.command_tx.send(SessionCommand::Close);
+        old.reader_task.abort();
+        old.writer_task.abort();
+        let _ = old
+            .handle
+            .disconnect(Disconnect::ByApplication, "replaced", "en")
+            .await;
+    }
+
+    Ok(SshConnectOutcome::Connected { connect_rtt_ms })
 }
 
-/// 写入终端输入
+/// 写入终端输入（同步入队，按序发往 SSH channel）
 #[tauri::command]
-pub async fn ssh_send_input(
+pub fn ssh_send_input(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     data: String,
 ) -> Result<(), String> {
-    let writer = {
+    require_main_window(&window)?;
+    let tx = {
         let map = state.sessions.lock().unwrap();
-        map.get(&session_id).map(|s| s.writer.clone()) // 克隆 Arc 后立刻释放锁
+        map.get(&session_id).map(|s| s.command_tx.clone())
     }
     .ok_or("会话不存在")?;
-    writer
-        .data(data.as_bytes())
-        .await
-        .map_err(|e| format!("写入失败: {e}"))
+    tx.send(SessionCommand::Input(data.into_bytes()))
+        .map_err(|_| "写入失败：终端输出通道已关闭".to_string())
 }
 
 /// 同步终端窗口尺寸
 #[tauri::command]
-pub async fn ssh_resize(
+pub fn ssh_resize(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    let writer = {
+    require_main_window(&window)?;
+    let tx = {
         let map = state.sessions.lock().unwrap();
-        map.get(&session_id).map(|s| s.writer.clone())
+        map.get(&session_id).map(|s| s.command_tx.clone())
     }
     .ok_or("会话不存在")?;
-    writer
-        .window_change(cols as u32, rows as u32, 0, 0)
-        .await
-        .map_err(|e| format!("调整尺寸失败: {e}"))
+    tx.send(SessionCommand::Resize {
+        cols: cols as u32,
+        rows: rows as u32,
+    })
+    .map_err(|_| "调整尺寸失败：终端通道已关闭".to_string())
 }
 
 /// 主动断开（幂等）
 #[tauri::command]
-pub async fn ssh_disconnect(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+pub async fn ssh_disconnect(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    require_main_window(&window)?;
     let session = state.sessions.lock().unwrap().remove(&session_id);
     if let Some(s) = session {
-        let _ = s.writer.eof().await;
+        let _ = s.command_tx.send(SessionCommand::Close);
         s.reader_task.abort();
+        s.writer_task.abort();
         let _ = s
             .handle
             .disconnect(Disconnect::ByApplication, "", "en")
             .await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_fingerprint, verify_pinned_fingerprint, HostKeyChallenge};
+
+    #[test]
+    fn host_key_pinning_handles_first_use_match_and_mismatch() {
+        assert_eq!(normalize_fingerprint(Some("  SHA256:abc== ")), Some("SHA256:abc".into()));
+        assert_eq!(normalize_fingerprint(Some("   ")), None);
+
+        let untrusted = verify_pinned_fingerprint(None, "SHA256:abc", "ssh-ed25519").unwrap_err();
+        assert_eq!(
+            untrusted,
+            HostKeyChallenge {
+                fingerprint: "SHA256:abc".to_string(),
+                algorithm: "ssh-ed25519".to_string(),
+                changed: false,
+            }
+        );
+
+        assert!(verify_pinned_fingerprint(Some("SHA256:abc="), "SHA256:abc", "ssh-ed25519").is_ok());
+
+        let changed =
+            verify_pinned_fingerprint(Some("SHA256:old"), "SHA256:new", "ssh-ed25519").unwrap_err();
+        assert_eq!(
+            changed,
+            HostKeyChallenge {
+                fingerprint: "SHA256:new".to_string(),
+                algorithm: "ssh-ed25519".to_string(),
+                changed: true,
+            }
+        );
+    }
 }

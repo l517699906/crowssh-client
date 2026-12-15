@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { Eraser, PlugZap, RefreshCw, TerminalSquare } from "lucide-react";
 import type { ServerConfig, TerminalSession } from "../../types";
 import type { useTerminals } from "../../hooks/useTerminals";
 import { ErrorBoundary } from "../common/ErrorBoundary";
 import { TerminalTabs } from "./TerminalTabs";
-import { TerminalView, type TerminalTransportInfo, type TerminalViewHandle } from "./TerminalView";
+import { TerminalView, type TerminalViewHandle } from "./TerminalView";
 import "./terminal.css";
 
 interface Props {
@@ -33,21 +33,6 @@ export function TerminalPanel({ terminals, servers, panelVisible, showTabs = tru
   const viewRefs = useRef(new Map<string, TerminalViewHandle>());
   const reconnectingRef = useRef(new Set<string>());
   const manuallyDisconnectedRef = useRef(new Set<string>());
-  const [transportBySession, setTransportBySession] = useState<
-    Record<string, TerminalTransportInfo>
-  >({});
-  const handleTransportChange = useCallback(
-    (sessionId: string, info: TerminalTransportInfo) => {
-      setTransportBySession((prev) => {
-        const cur = prev[sessionId];
-        if (cur && cur.transport === info.transport && cur.rttMs === info.rttMs) {
-          return prev;
-        }
-        return { ...prev, [sessionId]: info };
-      });
-    },
-    [],
-  );
   useEffect(() => {
     const liveIds = new Set(sessions.map((session) => session.id));
     Object.keys(snapRef.current).forEach((id) => {
@@ -55,15 +40,6 @@ export function TerminalPanel({ terminals, servers, panelVisible, showTabs = tru
     });
     manuallyDisconnectedRef.current.forEach((id) => {
       if (!liveIds.has(id)) manuallyDisconnectedRef.current.delete(id);
-    });
-    setTransportBySession((prev) => {
-      const keys = Object.keys(prev);
-      if (keys.every((id) => liveIds.has(id))) return prev;
-      const next: Record<string, TerminalTransportInfo> = {};
-      for (const id of keys) {
-        if (liveIds.has(id)) next[id] = prev[id];
-      }
-      return next;
     });
   }, [sessions]);
   const resolve = (s: TerminalSession): ServerConfig | undefined => {
@@ -74,7 +50,6 @@ export function TerminalPanel({ terminals, servers, panelVisible, showTabs = tru
 
   const activeSession = sessions.find((session) => session.id === activeId);
   const activeServer = activeSession ? resolve(activeSession) : undefined;
-  const activeTransport = activeSession ? transportBySession[activeSession.id] : undefined;
   const canReconnect =
     activeSession?.status === "disconnected" || activeSession?.status === "error";
   const sessionCountByServer = new Map<string, number>();
@@ -138,29 +113,6 @@ export function TerminalPanel({ terminals, servers, panelVisible, showTabs = tru
                     ? "连接失败"
                     : "已断开"}
             </span>
-            {activeSession.status === "connected" && activeTransport && (
-              <span
-                className={`terminal-transport-pill${
-                  activeTransport.transport === "http" ||
-                  (activeTransport.rttMs !== null && activeTransport.rttMs >= 150)
-                    ? " warn"
-                    : ""
-                }`}
-                title={
-                  activeTransport.transport === "http"
-                    ? "WebSocket 连接失败，已降级为 HTTP 轮询"
-                    : activeTransport.rttMs !== null
-                      ? `WebSocket 往返延迟 ${activeTransport.rttMs} ms`
-                      : "WebSocket 通道已建立"
-                }
-              >
-                {activeTransport.transport === "http"
-                  ? "HTTP 轮询（高延迟）"
-                  : activeTransport.rttMs !== null
-                    ? `WS · ${activeTransport.rttMs}ms`
-                    : "WS"}
-              </span>
-            )}
           </div>
           <div className="terminal-toolbar-actions">
             {canReconnect && (
@@ -185,7 +137,7 @@ export function TerminalPanel({ terminals, servers, panelVisible, showTabs = tru
               className="icon-btn"
               type="button"
               title="断开连接"
-              disabled={!activeSession.backendSessionId || canReconnect}
+              disabled={(activeSession.status !== "connected" && !activeSession.backendSessionId) || canReconnect}
               onClick={() => void handleDisconnect(activeSession)}
             >
               <PlugZap size={15} />
@@ -243,7 +195,6 @@ export function TerminalPanel({ terminals, servers, panelVisible, showTabs = tru
                   setStatus={setStatus}
                   onConnected={onConnectionReady}
                   onHostKeyChallenge={(challenge) => onHostKeyChallenge(server, s.id, challenge)}
-                  onTransportChange={handleTransportChange}
                 />
               </ErrorBoundary>
             ) : null;

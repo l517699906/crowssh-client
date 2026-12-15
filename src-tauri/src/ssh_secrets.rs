@@ -61,21 +61,25 @@ pub async fn ssh_credentials_save(
     .map_err(|error| format!("保存服务器凭据任务失败: {error}"))?
 }
 
+pub(crate) fn read_credentials_sync(connection_id: &str) -> Result<Option<SshCredentials>, String> {
+    match entry(connection_id)?.get_password() {
+        Ok(serialized) => serde_json::from_str(&serialized)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        Err(Error::NoEntry) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 #[tauri::command]
 pub async fn ssh_credentials_read(
     window: WebviewWindow,
     connection_id: String,
 ) -> Result<Option<SshCredentials>, String> {
     require_main_window(&window)?;
-    tauri::async_runtime::spawn_blocking(move || match entry(&connection_id)?.get_password() {
-        Ok(serialized) => serde_json::from_str(&serialized)
-            .map(Some)
-            .map_err(|error| error.to_string()),
-        Err(Error::NoEntry) => Ok(None),
-        Err(error) => Err(error.to_string()),
-    })
-    .await
-    .map_err(|error| format!("读取服务器凭据任务失败: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || read_credentials_sync(&connection_id))
+        .await
+        .map_err(|error| format!("读取服务器凭据任务失败: {error}"))?
 }
 
 #[tauri::command]
